@@ -10,6 +10,7 @@ loss, support fair policy comparisons, and produce logs suitable for reporting.
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -71,6 +72,42 @@ class TrialResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    """Write JSON atomically via .tmp + fsync + os.replace so crashes never corrupt logs."""
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    payload = json.dumps(data, indent=2) + "\n"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
+def _load_existing_results(run_dir: Path) -> list[TrialResult]:
+    """Load previously completed trial results from ``run_dir/trials/*/result.json``."""
+    trials_root = run_dir / "trials"
+    if not trials_root.is_dir():
+        return []
+    loaded: list[TrialResult] = []
+    for res_path in sorted(trials_root.glob("*/result.json")):
+        try:
+            raw = json.loads(res_path.read_text(encoding="utf-8"))
+            loaded.append(
+                TrialResult(
+                    trial_index=int(raw["trial_index"]),
+                    condition_id=str(raw["condition_id"]),
+                    success=bool(raw["success"]),
+                    steps=int(raw["steps"]),
+                    early_stop=bool(raw["early_stop"]),
+                    timeout_s=float(raw["timeout_s"]),
+                    saved_episode=raw.get("saved_episode"),
+                )
+            )
+        except Exception:
+            continue
+    return loaded
 
 
 def load_protocol(path: str | Path) -> Protocol:
@@ -164,6 +201,21 @@ def summarize(results: list[TrialResult], condition_ids: list[str]) -> dict[str,
     }
 
 
+def _checkpoint_summary(
+    run_dir: Path,
+    results: list[TrialResult],
+    condition_ids: list[str],
+    n_saved: int,
+    success_dataset: Any | None,
+) -> dict[str, Any]:
+    summary = summarize(results, condition_ids)
+    summary["n_saved_success"] = n_saved
+    if success_dataset is not None:
+        summary["success_dataset"] = str(success_dataset.root)
+    _write_json_atomic(run_dir / "summary.json", summary)
+    return summary
+
+
 def run_protocol(
     *,
     protocol: Protocol,
@@ -183,15 +235,17 @@ def run_protocol(
     depth_camera_name: str = "wrist",
     success_dataset: Any | None = None,
     policy_tag: str = "act",
+    resume: bool = True,
 ) -> dict[str, Any]:
     n = protocol.n_trials_per_condition if n_trials is None else int(n_trials)
     if n < 1:
         raise ValueError("n_trials must be >= 1")
     effective = replace(protocol, n_trials_per_condition=n)
+    condition_ids = [c.id for c in effective.conditions]
     confirm = reset_confirm if reset_confirm is not None else _default_reset_confirm
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "protocol.json").write_text(json.dumps(effective.to_dict(), indent=2) + "\n")
+    _write_json_atomic(run_dir / "protocol.json", effective.to_dict())
     print(f"Task: {effective.task}", flush=True)
     print(f"Success: {effective.success_criterion}", flush=True)
     print(f"Timeout {effective.timeout_s}s  {n} trials × {len(effective.conditions)} conditions", flush=True)
@@ -202,12 +256,25 @@ def run_protocol(
             flush=True,
         )
 
-    results: list[TrialResult] = []
+    results: list[TrialResult] = _load_existing_results(run_dir) if resume else []
+    completed_per_cond: dict[str, int] = {}
+    for r in results:
+        completed_per_cond[r.condition_id] = completed_per_cond.get(r.condition_id, 0) + 1
+    n_saved = sum(1 for r in results if r.saved_episode is not None)
+    if results:
+        print(
+            f"Resuming eval in {run_dir}: skipping {len(results)} already-completed trial(s).",
+            flush=True,
+        )
+
     trial_index = 0
-    n_saved = 0
     for condition in effective.conditions:
+        already_done = completed_per_cond.get(condition.id, 0)
         for trial_i in range(n):
             trial_index += 1
+            if trial_i < already_done:
+                continue
+
             if effective.home_qpos is not None:
                 print("Returning slowly to demo start pose (keep the workspace clear)…", flush=True)
                 interpolate_to_qpos(
@@ -290,8 +357,10 @@ def run_protocol(
             results.append(result)
             trial_dir = run_dir / "trials" / f"{trial_index:04d}"
             trial_dir.mkdir(parents=True, exist_ok=True)
-            (trial_dir / "condition.json").write_text(json.dumps(asdict(condition), indent=2) + "\n")
-            (trial_dir / "result.json").write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+            _write_json_atomic(trial_dir / "condition.json", asdict(condition))
+            _write_json_atomic(trial_dir / "result.json", result.to_dict())
+            _checkpoint_summary(run_dir, results, condition_ids, n_saved, success_dataset)
+
             mark = "SUCCESS" if success else "FAIL"
             print(
                 f"Trial {trial_index:04d} {condition.id} {mark}  steps={steps} "
@@ -300,20 +369,16 @@ def run_protocol(
                 flush=True,
             )
 
-    summary = summarize(results, [c.id for c in effective.conditions])
-    summary["n_saved_success"] = n_saved
-    if success_dataset is not None:
-        summary["success_dataset"] = str(success_dataset.root)
-        if n_saved > 0:
-            from so101.dataset import compute_stats, write_stats
+    summary = _checkpoint_summary(run_dir, results, condition_ids, n_saved, success_dataset)
+    if success_dataset is not None and n_saved > 0:
+        from so101.dataset import compute_stats, write_stats
 
-            write_stats(success_dataset.root, compute_stats(success_dataset))
-            print(
-                f"Updated {success_dataset.root}/stats.json  "
-                f"episodes={success_dataset.meta.episode_count}",
-                flush=True,
-            )
-    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        write_stats(success_dataset.root, compute_stats(success_dataset))
+        print(
+            f"Updated {success_dataset.root}/stats.json  "
+            f"episodes={success_dataset.meta.episode_count}",
+            flush=True,
+        )
     print(
         f"pc_success={summary['pc_success']}  {summary['n_success']}/{summary['n_trials']}  "
         f"saved={n_saved}  logs={run_dir}",
