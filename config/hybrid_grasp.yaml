@@ -1,40 +1,49 @@
-# Depth grasp assist for hybrid SmolVLA (or ACT) eval.
-# Units: millimeters / degrees. Tune on the robot with wrist depth visible on the dashboard.
-enabled: true
-roi_frac: 0.3
-# Enter grasp earlier so we servo+close instead of ACT driving through.
-enter_mm: 200.0
-target_mm: 95.0
-exit_mm: 300.0
-tol_mm: 28.0
-min_mm: 40.0
-max_mm: 2000.0
-gain_deg_per_mm: 0.1
-vertical_joints: [shoulder_lift, elbow_flex]
-joint_signs:
-  shoulder_lift: 1.0
-  elbow_flex: 1.0
-max_delta_deg: 5.0
-close_gripper: true
-# From demos: closed gripper sits near ~1 (not 15).
-gripper_closed: 2.0
-hold_close_frames: 20
-# Shrink base arm motion while approaching enter (1.0 = off).
-approach_dampen: 0.35
-# Nearest-depth blob tracking: steer shoulder_pan so the closest cluster
-# stays near image center while approaching / grasping.
-track_enabled: true
-track_roi_frac: 0.7
-track_band_mm: 40.0
-gain_deg_per_norm: 8.0
-lateral_joints: [shoulder_pan]
-lateral_signs:
-  # If the arm pans the wrong way, flip to -1.0.
-  shoulder_pan: 1.0
-# Grasp detect: jaw stall OR depth still near target (keys are thin → small residual).
-detect_grasp: true
-stall_gap: 2.5
-gripper_open: 55.0
-retry_on_miss: 1
-depth_confirm: true
-depth_confirm_tol_mm: 40.0
+# Hybrid ACT/SmolVLA + RealSense D405 depth-assisted grasp configuration
+# Valid D405 metric working range: 0.07 m – 0.50 m
+
+depth:
+  camera_key: "wrist"
+  min_valid_m: 0.07
+  max_valid_m: 0.50
+  # Central ROI fraction [y0, y1, x0, x1] around the gripper jaws in wrist frame
+  roi_norm: [0.35, 0.70, 0.35, 0.65]
+  # Use 20th percentile of valid ROI depths to lock onto the bag clip rather than the table
+  depth_percentile: 20.0
+  min_valid_pixels: 40
+
+standoff:
+  # Pre-grasp standoff window (meters) inside D405's clean stereo depth zone
+  min_m: 0.10
+  max_m: 0.14
+  # Sigmoid midpoint where policy and depth controller share 50/50 authority
+  engage_dist_m: 0.13
+  # Below this distance (after engagement), D405 stereo degrades; latch depth controller
+  blind_zone_m: 0.05
+
+blending:
+  mode: "sigmoid"
+  sigmoid_slope: 60.0
+  # Exponential moving average on alpha to damp single-frame depth noise (1.0 = no smoothing)
+  alpha_ema: 0.35
+  # Disengage depth latch if policy retreats well outside standoff
+  disengage_dist_m: 0.20
+
+grasp_controller:
+  # SO-101 6-DOF joint indices:
+  # [0: shoulder_pan, 1: shoulder_lift, 2: elbow_flex, 3: wrist_flex, 4: wrist_roll, 5: gripper]
+  shoulder_lift_idx: 1
+  elbow_flex_idx: 2
+  wrist_flex_idx: 3
+  gripper_idx: 5
+
+  # Analytic descent increments per control step (rad/step at 50 Hz)
+  descent_gain_lift: 0.012
+  descent_gain_elbow: -0.010
+  descent_gain_wrist: 0.004
+  max_joint_delta_rad: 0.03
+
+  # Distance at which jaws snap shut and lift begins
+  close_dist_m: 0.078
+  close_hold_steps: 15
+  gripper_open_value: 1.0
+  gripper_closed_value: 0.0
