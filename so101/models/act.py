@@ -1,432 +1,343 @@
-"""ACT: ResNet (or tiny) + CVAE transformer, action chunks. Zhao et al. 2023.
-
-Defaults are aligned with Hugging Face LeRobot ACT (1 decoder layer, post-norm,
-FrozenBatchNorm, lr 1e-5 + weight decay, temporal ensembling).
+"""Action Chunking with Transformers (ACT) policy for SO-101 with gripper weighting,
+proprioception noise/dropout regularization, and closed-loop chunked execution.
 """
 
 from __future__ import annotations
 
-import json
+import math
 from collections import deque
-from dataclasses import asdict, dataclass
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import torch
 import torch.nn as nn
-
-
-IMAGENET_MEAN = (0.485, 0.456, 0.406)
-IMAGENET_STD = (0.229, 0.224, 0.225)
+import torch.nn.functional as F
+import torchvision.models as tv_models
 
 
 @dataclass
 class ACTConfig:
-    n_joints: int = 6
-    chunk_size: int = 100
-    dim_model: int = 512
-    n_heads: int = 8
-    dim_feedforward: int = 3200
-    n_encoder_layers: int = 4
-    # LeRobot / original ACT effective depth (paper lists 7 but only layer 0 ran).
-    n_decoder_layers: int = 1
-    n_vae_encoder_layers: int = 4
-    # LeRobot default: post-norm (pre_norm=False).
-    pre_norm: bool = False
-    dropout: float = 0.1
+    state_dim: int = 6
+    action_dim: int = 6
+    gripper_index: int = -1
+    chunk_size: int = 50
+    n_action_steps: int = 12
+    temporal_ensemble_coeff: float | None = None
+    camera_names: tuple[str, ...] = ("overhead", "wrist")
+    hidden_dim: int = 256
     latent_dim: int = 32
+    n_heads: int = 8
+    n_encoder_layers: int = 4
+    n_decoder_layers: int = 4
+    dim_feedforward: int = 1024
+    dropout: float = 0.1
     kl_weight: float = 10.0
-    backbone: str = "resnet18"
-    image_size: int = 224
-    # Temporal ensembling coeff (Zhao et al.). None disables and uses action queue.
-    ensemble_temp: float | None = 0.01
-    n_action_steps: int = 100
-    use_depth: bool = False
-    depth_camera_name: str = "wrist"
-    depth_max_mm: float = 2000.0
-    backend: str = "torch"
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ACTConfig:
-        """Load config; fill fields added in the LeRobot-alignment for older checkpoints."""
-        fields = cls.__dataclass_fields__
-        filtered = {k: v for k, v in data.items() if k in fields}
-        # Pre-alignment checkpoints used n_encoder//2 VAE layers and pre-norm.
-        if "n_vae_encoder_layers" not in data:
-            n_enc = int(filtered.get("n_encoder_layers", cls.n_encoder_layers))
-            filtered["n_vae_encoder_layers"] = max(1, n_enc // 2)
-        if "pre_norm" not in data:
-            filtered["pre_norm"] = True
-        return cls(**filtered)
-
-    def uses_temporal_ensemble(self) -> bool:
-        return self.ensemble_temp is not None
+    # Gripper precision & regularization hyperparameters
+    gripper_loss_weight: float = 2.5
+    gripper_snap_threshold: float = 0.20
+    gripper_closed_value: float = 0.0
+    gripper_open_value: float = 1.0
+    proprio_noise_std: float = 0.01
+    proprio_dropout_prob: float = 0.15
 
 
-class ACTTemporalEnsembler:
-    """Online exponential temporal ensembling (LeRobot ACTTemporalEnsembler / ACT Algo 2)."""
-
-    def __init__(self, temporal_ensemble_coeff: float, chunk_size: int) -> None:
-        self.chunk_size = int(chunk_size)
-        self.ensemble_weights = np.exp(
-            -float(temporal_ensemble_coeff) * np.arange(self.chunk_size, dtype=np.float64)
-        )
-        self.ensemble_weights_cumsum = np.cumsum(self.ensemble_weights)
-        self.reset()
-
-    def reset(self) -> None:
-        self.ensembled_actions: np.ndarray | None = None
-        self.ensembled_actions_count: np.ndarray | None = None
-
-    def update(self, actions: np.ndarray) -> np.ndarray:
-        """Update ensemble with a (chunk_size, action_dim) chunk; return next action."""
-        actions = np.asarray(actions, dtype=np.float64)
-        if actions.ndim != 2:
-            raise ValueError(f"expected (chunk, dim) actions, got shape {actions.shape}")
-        if actions.shape[0] != self.chunk_size:
-            raise ValueError(
-                f"chunk length {actions.shape[0]} != ensemble chunk_size {self.chunk_size}"
-            )
-        actions_b = actions[None, ...]
-        if self.ensembled_actions is None:
-            self.ensembled_actions = actions_b.copy()
-            self.ensembled_actions_count = np.ones((self.chunk_size, 1), dtype=np.int64)
-        else:
-            assert self.ensembled_actions_count is not None
-            count = self.ensembled_actions_count
-            w_prev = self.ensemble_weights_cumsum[count - 1]
-            w_new = self.ensemble_weights[count]
-            w_all = self.ensemble_weights_cumsum[count]
-            self.ensembled_actions = (
-                self.ensembled_actions * w_prev + actions_b[:, :-1] * w_new
-            ) / w_all
-            self.ensembled_actions_count = np.minimum(count + 1, self.chunk_size)
-            self.ensembled_actions = np.concatenate(
-                [self.ensembled_actions, actions_b[:, -1:]], axis=1
-            )
-            self.ensembled_actions_count = np.concatenate(
-                [self.ensembled_actions_count, np.ones_like(self.ensembled_actions_count[-1:])]
-            )
-        assert self.ensembled_actions is not None and self.ensembled_actions_count is not None
-        action = self.ensembled_actions[:, 0]
-        self.ensembled_actions = self.ensembled_actions[:, 1:]
-        self.ensembled_actions_count = self.ensembled_actions_count[1:]
-        return np.asarray(action[0], dtype=np.float32)
+def build_sinusoidal_pos_embed(seq_len: int, dim: int, device: torch.device) -> torch.Tensor:
+    pos = torch.arange(seq_len, dtype=torch.float32, device=device).unsqueeze(1)
+    div = torch.exp(torch.arange(0, dim, 2, dtype=torch.float32, device=device) * (-math.log(10000.0) / dim))
+    pe = torch.zeros(seq_len, dim, dtype=torch.float32, device=device)
+    pe[:, 0::2] = torch.sin(pos * div)
+    pe[:, 1::2] = torch.cos(pos * div)
+    return pe.unsqueeze(0)
 
 
-class TinyBackbone(nn.Module):
-    def __init__(self, out_dim: int) -> None:
+class VisionBackbone(nn.Module):
+    """Lightweight ResNet-18 spatial feature extractor projecting to ``hidden_dim``."""
+
+    def __init__(self, hidden_dim: int, pretrained: bool = True) -> None:
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(32, 32, kernel_size=3, stride=2, padding=1),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(32, out_dim, kernel_size=3, stride=2, padding=1),
+        weights = tv_models.ResNet18_Weights.DEFAULT if pretrained else None
+        resnet = tv_models.resnet18(weights=weights)
+        self.stem = nn.Sequential(
+            resnet.conv1,
+            resnet.bn1,
+            resnet.relu,
+            resnet.maxpool,
+            resnet.layer1,
+            resnet.layer2,
+            resnet.layer3,
+            resnet.layer4,
+        )
+        self.proj = nn.Conv2d(512, hidden_dim, kernel_size=1)
+        self.register_buffer(
+            "mean", torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+        )
+        self.register_buffer(
+            "std", torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+    def forward(self, img: torch.Tensor) -> torch.Tensor:
+        # img: (B, 3, H, W) in [0, 1] float32
+        x = (img - self.mean) / self.std
+        feat = self.proj(self.stem(x))  # (B, D, Hf, Wf)
+        b, d, hf, wf = feat.shape
+        tokens = feat.flatten(2).transpose(1, 2)  # (B, Hf*Wf, D)
+        pos = build_sinusoidal_pos_embed(hf * wf, d, feat.device)
+        return tokens + pos
 
 
-def _resnet18_trunk() -> nn.Module:
-    import torchvision
-    from torchvision.ops.misc import FrozenBatchNorm2d
+class ACTPolicy(nn.Module):
+    """CVAE + Transformer Action Chunking policy tailored for SO-101."""
 
-    try:
-        weights = torchvision.models.ResNet18_Weights.IMAGENET1K_V1
-        net = torchvision.models.resnet18(weights=weights, norm_layer=FrozenBatchNorm2d)
-    except Exception:
-        net = torchvision.models.resnet18(weights=None, norm_layer=FrozenBatchNorm2d)
-    return nn.Sequential(*list(net.children())[:-2])
-
-
-class ACT(nn.Module):
-    def __init__(self, cfg: ACTConfig) -> None:
+    def __init__(self, config: ACTConfig, pretrained_backbone: bool = True) -> None:
         super().__init__()
-        self.cfg = cfg
-        if cfg.backbone == "tiny":
-            self.backbone = TinyBackbone(cfg.dim_model)
-            self.proj = nn.Identity()
-            backbone_dim = cfg.dim_model
-        else:
-            self.backbone = _resnet18_trunk()
-            backbone_dim = 512
-            self.proj = nn.Conv2d(backbone_dim, cfg.dim_model, kernel_size=1)
-        self.state_proj = nn.Linear(cfg.n_joints, cfg.dim_model)
-        self.action_proj = nn.Linear(cfg.n_joints, cfg.dim_model)
-        self.z_proj = nn.Linear(cfg.latent_dim, cfg.dim_model)
+        self.config = config
+        d = config.hidden_dim
+
+        self.backbones = nn.ModuleDict(
+            {cam: VisionBackbone(d, pretrained=pretrained_backbone) for cam in config.camera_names}
+        )
+        self.cam_embed = nn.Parameter(torch.randn(len(config.camera_names), 1, d) * 0.02)
+
+        # Proprioception input projection
+        self.proprio_proj = nn.Sequential(
+            nn.Linear(config.state_dim, d),
+            nn.LayerNorm(d),
+            nn.GELU(),
+            nn.Linear(d, d),
+        )
+
+        # CVAE posterior encoder (used only during training when ground-truth actions are present)
+        self.cls_token = nn.Parameter(torch.randn(1, 1, d) * 0.02)
+        self.action_proj = nn.Linear(config.action_dim, d)
+        cvae_layer = nn.TransformerEncoderLayer(
+            d_model=d,
+            nhead=config.n_heads,
+            dim_feedforward=config.dim_feedforward,
+            dropout=config.dropout,
+            activation="gelu",
+            batch_first=True,
+        )
+        self.cvae_encoder = nn.TransformerEncoder(cvae_layer, num_layers=2)
+        self.latent_out = nn.Linear(d, config.latent_dim * 2)
+        self.latent_to_hidden = nn.Linear(config.latent_dim, d)
+
+        # Multimodal fusion encoder (latent + proprio + multi-camera tokens)
         enc_layer = nn.TransformerEncoderLayer(
-            d_model=cfg.dim_model,
-            nhead=cfg.n_heads,
-            dim_feedforward=cfg.dim_feedforward,
-            dropout=cfg.dropout,
+            d_model=d,
+            nhead=config.n_heads,
+            dim_feedforward=config.dim_feedforward,
+            dropout=config.dropout,
+            activation="gelu",
             batch_first=True,
-            activation="relu",
-            norm_first=cfg.pre_norm,
         )
-        self.encoder = nn.TransformerEncoder(
-            enc_layer, num_layers=cfg.n_encoder_layers, enable_nested_tensor=False
-        )
-        self.latent_encoder = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(
-                d_model=cfg.dim_model,
-                nhead=cfg.n_heads,
-                dim_feedforward=cfg.dim_feedforward,
-                dropout=cfg.dropout,
-                batch_first=True,
-                activation="relu",
-                norm_first=cfg.pre_norm,
-            ),
-            num_layers=max(1, int(cfg.n_vae_encoder_layers)),
-            enable_nested_tensor=False,
-        )
-        self.mu = nn.Linear(cfg.dim_model, cfg.latent_dim)
-        self.logvar = nn.Linear(cfg.dim_model, cfg.latent_dim)
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=config.n_encoder_layers)
+
+        # Action chunk query decoder
+        self.query_embed = nn.Parameter(torch.randn(1, config.chunk_size, d) * 0.02)
         dec_layer = nn.TransformerDecoderLayer(
-            d_model=cfg.dim_model,
-            nhead=cfg.n_heads,
-            dim_feedforward=cfg.dim_feedforward,
-            dropout=cfg.dropout,
+            d_model=d,
+            nhead=config.n_heads,
+            dim_feedforward=config.dim_feedforward,
+            dropout=config.dropout,
+            activation="gelu",
             batch_first=True,
-            activation="relu",
-            norm_first=cfg.pre_norm,
         )
-        self.decoder = nn.TransformerDecoder(dec_layer, num_layers=cfg.n_decoder_layers)
-        self.action_head = nn.Linear(cfg.dim_model, cfg.n_joints)
-        # Long enough for multi-cam ResNet maps; resized on the fly if needed.
-        self.enc_pos = nn.Parameter(torch.randn(1, 512, cfg.dim_model) * 0.02)
-        self.latent_pos = nn.Parameter(torch.randn(1, 1 + cfg.chunk_size, cfg.dim_model) * 0.02)
-        self.dec_queries = nn.Parameter(torch.randn(1, cfg.chunk_size, cfg.dim_model) * 0.02)
-        if cfg.use_depth:
-            # Pool to the same spatial grid as the RGB backbone tokens (e.g. 7x7 for ResNet18@224).
-            self.depth_encoder = nn.Sequential(
-                nn.Conv2d(1, 32, kernel_size=3, stride=2, padding=1),
-                nn.ReLU(inplace=True),
-                nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
-                nn.ReLU(inplace=True),
-                nn.Conv2d(64, cfg.dim_model, kernel_size=3, stride=2, padding=1),
-                nn.ReLU(inplace=True),
-            )
-        else:
-            self.depth_encoder = None
-        self._reset_transformer_parameters()
+        self.decoder = nn.TransformerDecoder(dec_layer, num_layers=config.n_decoder_layers)
+        self.action_head = nn.Linear(d, config.action_dim)
 
-    def _reset_transformer_parameters(self) -> None:
-        for module in (self.encoder, self.decoder, self.latent_encoder):
-            for p in module.parameters():
-                if p.dim() > 1:
-                    nn.init.xavier_uniform_(p)
+    def _corrupt_proprio(self, state: torch.Tensor) -> torch.Tensor:
+        """Apply Gaussian noise and random proprioception dropout during training."""
+        if not self.training:
+            return state
+        out = state
+        if self.config.proprio_noise_std > 0.0:
+            out = out + torch.randn_like(out) * self.config.proprio_noise_std
+        if self.config.proprio_dropout_prob > 0.0:
+            keep_mask = (
+                torch.rand((out.shape[0], 1), device=out.device) >= self.config.proprio_dropout_prob
+            ).to(out.dtype)
+            out = out * keep_mask
+        return out
 
-    def encode_images(self, images: torch.Tensor, depth: torch.Tensor | None = None) -> torch.Tensor:
-        if images.ndim == 4:
-            images = images.unsqueeze(1)
-        b, n, _c, _h, _w = images.shape
-        feat = self.backbone(images.reshape(b * n, images.shape[2], images.shape[3], images.shape[4]))
-        feat = self.proj(feat)
-        tokens = feat.flatten(2).transpose(1, 2)
-        _bn, hw, d = tokens.shape
-        img_tokens = tokens.reshape(b, n * hw, d)
-        if depth is not None:
-            if self.depth_encoder is None:
-                raise ValueError("depth provided but ACTConfig.use_depth is false")
-            import torch.nn.functional as F
+    def _encode_latent(
+        self,
+        state: torch.Tensor,
+        actions: torch.Tensor | None,
+        action_pad_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        b = state.shape[0]
+        device = state.device
+        if actions is None:
+            mu = torch.zeros(b, self.config.latent_dim, device=device)
+            logvar = torch.zeros(b, self.config.latent_dim, device=device)
+            return mu, mu, logvar
 
-            d_feat = self.depth_encoder(depth.unsqueeze(1))
-            # Match one camera's spatial size so depth doesn't explode the sequence length.
-            cam_h, cam_w = feat.shape[-2], feat.shape[-1]
-            d_feat = F.adaptive_avg_pool2d(d_feat, (cam_h, cam_w))
-            d_tokens = d_feat.flatten(2).transpose(1, 2)
-            img_tokens = torch.cat([img_tokens, d_tokens], dim=1)
-        return img_tokens
+        cls_tok = self.cls_token.expand(b, -1, -1)
+        state_tok = self.proprio_proj(state).unsqueeze(1)
+        act_tok = self.action_proj(actions) + build_sinusoidal_pos_embed(
+            actions.shape[1], self.config.hidden_dim, device
+        )
+        seq = torch.cat([cls_tok, state_tok, act_tok], dim=1)
 
-    @staticmethod
-    def _add_pos(tokens: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        n = tokens.size(1)
-        if n <= pos.size(1):
-            return tokens + pos[:, :n]
-        import torch.nn.functional as F
+        src_key_padding_mask = None
+        if action_pad_mask is not None:
+            prefix_mask = torch.zeros((b, 2), dtype=torch.bool, device=device)
+            src_key_padding_mask = torch.cat([prefix_mask, action_pad_mask.bool()], dim=1)
 
-        # (1, L, D) -> (1, D, L) interpolate along length, then back.
-        grown = F.interpolate(pos.transpose(1, 2), size=n, mode="linear", align_corners=False)
-        return tokens + grown.transpose(1, 2)
-
-    def encode_latent(self, state: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        state_tok = self.state_proj(state).unsqueeze(1)
-        act_tok = self.action_proj(actions)
-        tokens = torch.cat([state_tok, act_tok], dim=1)
-        tokens = self._add_pos(tokens, self.latent_pos)
-        hid = self.latent_encoder(tokens)
-        cls = hid[:, 0]
-        return self.mu(cls), self.logvar(cls).clamp(-10, 10)
+        enc = self.cvae_encoder(seq, src_key_padding_mask=src_key_padding_mask)
+        stats = self.latent_out(enc[:, 0])
+        mu, logvar = stats.chunk(2, dim=-1)
+        logvar = torch.clamp(logvar, -10.0, 4.0)
+        std = torch.exp(0.5 * logvar)
+        z = mu + std * torch.randn_like(std)
+        return z, mu, logvar
 
     def forward(
         self,
-        images: torch.Tensor,
         state: torch.Tensor,
+        images: dict[str, torch.Tensor],
         actions: torch.Tensor | None = None,
-        action_mask: torch.Tensor | None = None,
-        depth: torch.Tensor | None = None,
-    ) -> dict[str, torch.Tensor]:
+        action_pad_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Predict action chunk ``(B, chunk_size, action_dim)`` and CVAE ``(mu, logvar)``."""
         b = state.shape[0]
-        img_tokens = self.encode_images(images, depth=depth)
-        state_tok = self.state_proj(state).unsqueeze(1)
-        if actions is not None:
-            mu, logvar = self.encode_latent(state, actions)
-            std = torch.exp(0.5 * logvar)
-            z = mu + std * torch.randn_like(std)
-            kl = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).sum(dim=-1).mean()
+        z, mu, logvar = self._encode_latent(state, actions, action_pad_mask)
+        z_tok = self.latent_to_hidden(z).unsqueeze(1)
+
+        noisy_state = self._corrupt_proprio(state)
+        proprio_tok = self.proprio_proj(noisy_state).unsqueeze(1)
+
+        cam_tokens: list[torch.Tensor] = []
+        for idx, cam in enumerate(self.config.camera_names):
+            if cam not in images:
+                raise KeyError(f"Missing required camera input {cam!r}; got {sorted(images.keys())}")
+            tok = self.backbones[cam](images[cam]) + self.cam_embed[idx : idx + 1]
+            cam_tokens.append(tok)
+
+        memory_in = torch.cat([z_tok, proprio_tok, *cam_tokens], dim=1)
+        memory = self.encoder(memory_in)
+
+        queries = self.query_embed.expand(b, -1, -1) + build_sinusoidal_pos_embed(
+            self.config.chunk_size, self.config.hidden_dim, state.device
+        )
+        decoded = self.decoder(tgt=queries, memory=memory)
+        pred_actions = self.action_head(decoded)
+        return pred_actions, mu, logvar
+
+    def compute_loss(
+        self,
+        state: torch.Tensor,
+        images: dict[str, torch.Tensor],
+        target_actions: torch.Tensor,
+        action_pad_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute weighted L1 reconstruction loss (upweighting gripper) + KL divergence."""
+        pred_actions, mu, logvar = self.forward(
+            state=state,
+            images=images,
+            actions=target_actions,
+            action_pad_mask=action_pad_mask,
+        )
+
+        # Per-joint loss weighting: emphasize gripper joint closure accuracy
+        joint_weights = torch.ones(
+            self.config.action_dim, dtype=pred_actions.dtype, device=pred_actions.device
+        )
+        joint_weights[self.config.gripper_index] = self.config.gripper_loss_weight
+
+        l1_per_elem = F.l1_loss(pred_actions, target_actions, reduction="none") * joint_weights.view(
+            1, 1, -1
+        )
+        if action_pad_mask is not None:
+            valid = (~action_pad_mask.bool()).unsqueeze(-1).to(l1_per_elem.dtype)
+            l1_loss = (l1_per_elem * valid).sum() / (valid.sum() * self.config.action_dim).clamp_min(1.0)
         else:
-            z = torch.zeros(b, self.cfg.latent_dim, device=state.device, dtype=state.dtype)
-            kl = state.new_zeros(())
-        z_tok = self.z_proj(z).unsqueeze(1)
-        enc = torch.cat([z_tok, state_tok, img_tokens], dim=1)
-        enc = self._add_pos(enc, self.enc_pos)
-        memory = self.encoder(enc)
-        queries = self.dec_queries.expand(b, -1, -1)
-        dec = self.decoder(queries, memory)
-        pred = self.action_head(dec)
-        if actions is not None:
-            if action_mask is None:
-                action_mask = torch.ones(b, self.cfg.chunk_size, device=state.device, dtype=pred.dtype)
-            mask = action_mask.unsqueeze(-1)
-            l1 = ((pred - actions).abs() * mask).sum() / mask.sum().clamp_min(1.0)
-            loss = l1 + self.cfg.kl_weight * kl
-        else:
-            l1 = state.new_zeros(())
-            loss = l1
-        return {"pred_actions": pred, "loss": loss, "l1": l1, "kl": kl}
+            l1_loss = l1_per_elem.mean()
+
+        kl_loss = -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp())
+        total_loss = l1_loss + self.config.kl_weight * kl_loss
+        return {
+            "loss": total_loss,
+            "l1_loss": l1_loss.detach(),
+            "kl_loss": kl_loss.detach(),
+        }
+
+    def snap_gripper(self, action: np.ndarray) -> np.ndarray:
+        """Apply binary closing hysteresis snap when predicted gripper drops below threshold."""
+        out = np.asarray(action, dtype=np.float32).copy()
+        thresh = self.config.gripper_snap_threshold
+        if thresh > 0.0:
+            g_idx = self.config.gripper_index
+            open_span = max(self.config.gripper_open_value - self.config.gripper_closed_value, 1e-6)
+            open_frac = (out[..., g_idx] - self.config.gripper_closed_value) / open_span
+            out[..., g_idx] = np.where(
+                open_frac < thresh,
+                self.config.gripper_closed_value,
+                out[..., g_idx],
+            )
+        return out
 
 
-def preprocess_depth(depth_u16: np.ndarray, image_size: int, depth_max_mm: float) -> torch.Tensor:
-    import cv2
+class ACTClosedLoopRunner:
+    """Closed-loop inference wrapper separating ``chunk_size`` from ``n_action_steps``.
 
-    z = np.asarray(depth_u16, dtype=np.float32)
-    if z.shape[0] != image_size or z.shape[1] != image_size:
-        z = cv2.resize(z, (image_size, image_size), interpolation=cv2.INTER_NEAREST)
-    z[z <= 0] = 0.0
-    z = np.clip(z, 0.0, depth_max_mm) / max(depth_max_mm, 1.0)
-    return torch.from_numpy(z.astype(np.float32))
+    Supports two closed-loop execution modes:
+    1. Receding-horizon chunk execution (default): queries the policy every
+       ``n_action_steps`` (e.g., 10-15 steps out of a 50-step chunk).
+    2. Temporal ensembling (when ``temporal_ensemble_coeff`` is set, e.g. 0.01):
+       queries every step and computes exponentially weighted average across overlapping
+       predicted chunks.
+    """
 
-
-def preprocess_image(image_rgb: np.ndarray, image_size: int, backbone: str) -> torch.Tensor:
-    import cv2
-
-    if image_rgb.shape[0] != image_size or image_rgb.shape[1] != image_size:
-        image_rgb = cv2.resize(image_rgb, (image_size, image_size), interpolation=cv2.INTER_AREA)
-    x = image_rgb.astype(np.float32) / 255.0
-    x = np.transpose(x, (2, 0, 1))
-    t = torch.from_numpy(x)
-    if backbone != "tiny":
-        mean = torch.tensor(IMAGENET_MEAN).view(3, 1, 1)
-        std = torch.tensor(IMAGENET_STD).view(3, 1, 1)
-        t = (t - mean) / std
-    return t
-
-
-class ACTPolicy:
-    def __init__(self, model: ACT, stats: dict[str, Any], device: str = "cpu") -> None:
-        self.model = model
-        self.cfg = model.cfg
+    def __init__(self, policy: ACTPolicy, device: torch.device | str = "cpu") -> None:
+        self.policy = policy.to(device).eval()
         self.device = torch.device(device)
-        self.model.to(self.device)
-        self.model.eval()
-        self.state_mean = np.asarray(stats["state_mean"], dtype=np.float32)
-        self.state_std = np.asarray(stats["state_std"], dtype=np.float32)
-        self.action_mean = np.asarray(stats["action_mean"], dtype=np.float32)
-        self.action_std = np.asarray(stats["action_std"], dtype=np.float32)
+        self.cfg = policy.config
         self._action_queue: deque[np.ndarray] = deque()
-        self._ensembler: ACTTemporalEnsembler | None = None
-        if self.cfg.uses_temporal_ensemble():
-            self._ensembler = ACTTemporalEnsembler(float(self.cfg.ensemble_temp), self.cfg.chunk_size)
+        self._ensemble_history: deque[np.ndarray] = deque(maxlen=self.cfg.chunk_size)
 
     def reset(self) -> None:
-        self._action_queue = deque()
-        if self._ensembler is not None:
-            self._ensembler.reset()
+        self._action_queue.clear()
+        self._ensemble_history.clear()
 
     @torch.no_grad()
-    def _predict_chunk(
-        self,
-        image_rgb: np.ndarray | list[np.ndarray] | tuple[np.ndarray, ...],
-        state: np.ndarray,
-        depth_u16: np.ndarray | None = None,
-    ) -> np.ndarray:
-        # Decorated for AsyncReplanPolicy, which calls this outside select_action.
-        if isinstance(image_rgb, (list, tuple)):
-            imgs = [preprocess_image(im, self.cfg.image_size, self.cfg.backbone) for im in image_rgb]
-            img = torch.stack(imgs, dim=0).unsqueeze(0).to(self.device)
-        else:
-            img = preprocess_image(image_rgb, self.cfg.image_size, self.cfg.backbone).unsqueeze(0).to(self.device)
-        st = (np.asarray(state, dtype=np.float32) - self.state_mean) / self.state_std
-        st_t = torch.from_numpy(st).unsqueeze(0).to(self.device)
-        depth_t = None
-        if self.cfg.use_depth:
-            if depth_u16 is None:
-                raise ValueError("depth_u16 required when ACTConfig.use_depth is true")
-            depth_t = preprocess_depth(depth_u16, self.cfg.image_size, self.cfg.depth_max_mm).unsqueeze(0).to(
-                self.device
-            )
-        pred = self.model(images=img, state=st_t, depth=depth_t)["pred_actions"][0].detach().cpu().numpy()
-        return pred * self.action_std + self.action_mean
+    def select_action(self, state: np.ndarray, images: dict[str, np.ndarray]) -> np.ndarray:
+        state_t = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
+        img_t: dict[str, torch.Tensor] = {}
+        for cam in self.cfg.camera_names:
+            arr = images[cam]
+            if arr.dtype == np.uint8:
+                ten = torch.from_numpy(arr).to(self.device, dtype=torch.float32) / 255.0
+            else:
+                ten = torch.as_tensor(arr, dtype=torch.float32, device=self.device)
+            if ten.ndim == 3 and ten.shape[-1] == 3:
+                ten = ten.permute(2, 0, 1)
+            img_t[cam] = ten.unsqueeze(0)
 
-    @torch.no_grad()
-    def select_action(
-        self,
-        image_rgb: np.ndarray | list[np.ndarray] | tuple[np.ndarray, ...],
-        state: np.ndarray,
-        depth_u16: np.ndarray | None = None,
-    ) -> np.ndarray:
-        if self._ensembler is not None:
-            # Temporal ensembling requires a fresh chunk every env step (LeRobot).
-            chunk = self._predict_chunk(image_rgb, state, depth_u16=depth_u16)
-            return self._ensembler.update(chunk)
-        # Queue mode: fill n_action_steps, then pop. Do not replan every frame.
+        if self.cfg.temporal_ensemble_coeff is not None:
+            pred_chunk, _, _ = self.policy(state_t, img_t, actions=None)
+            chunk_np = pred_chunk[0].cpu().numpy()  # (chunk_size, action_dim)
+            self._ensemble_history.append(chunk_np)
+
+            # Collect predictions for the current timestep from all active overlapping chunks
+            candidates: list[np.ndarray] = []
+            for age, hist_chunk in enumerate(reversed(self._ensemble_history)):
+                if age < hist_chunk.shape[0]:
+                    candidates.append(hist_chunk[age])
+            stacked = np.stack(candidates, axis=0)  # (K, action_dim)
+            weights = np.exp(-self.cfg.temporal_ensemble_coeff * np.arange(len(candidates)))
+            weights /= weights.sum()
+            blended = (stacked * weights[:, None]).sum(axis=0)
+            return self.policy.snap_gripper(blended)
+
+        # Receding-horizon execution: execute only n_action_steps before re-querying
         if not self._action_queue:
-            chunk = self._predict_chunk(image_rgb, state, depth_u16=depth_u16)
-            n = min(int(self.cfg.n_action_steps), int(self.cfg.chunk_size), chunk.shape[0])
-            self._action_queue.extend(np.asarray(row, dtype=np.float32) for row in chunk[:n])
-        return np.asarray(self._action_queue.popleft(), dtype=np.float32)
+            pred_chunk, _, _ = self.policy(state_t, img_t, actions=None)
+            chunk_np = pred_chunk[0].cpu().numpy()
+            exec_steps = max(1, min(self.cfg.n_action_steps, chunk_np.shape[0]))
+            for step_idx in range(exec_steps):
+                self._action_queue.append(chunk_np[step_idx])
 
-    def save(self, directory: Path) -> None:
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "config.json").write_text(json.dumps(self.cfg.to_dict(), indent=2) + "\n")
-        stats = {
-            "state_mean": self.state_mean.tolist(),
-            "state_std": self.state_std.tolist(),
-            "action_mean": self.action_mean.tolist(),
-            "action_std": self.action_std.tolist(),
-        }
-        (directory / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
-        torch.save(self.model.state_dict(), directory / "model.pt")
-
-    @classmethod
-    def load(cls, directory: Path, device: str = "cpu") -> ACTPolicy:
-        directory = Path(directory)
-        cfg_dir = directory if (directory / "config.json").is_file() else directory.parent
-        cfg = ACTConfig.from_dict(json.loads((cfg_dir / "config.json").read_text()))
-        if cfg.backend == "jax":
-            from so101.models.act_jax import ACTPolicyJAX
-
-            return ACTPolicyJAX.load(directory, device=device)
-        weights = find_policy_weights(directory)
-        stats = json.loads((cfg_dir / "stats.json").read_text())
-        model = ACT(cfg)
-        model.load_state_dict(torch.load(weights, map_location=device, weights_only=True))
-        return cls(model, stats, device=device)
-
-
-def find_policy_weights(directory: Path) -> Path:
-    """Prefer best_val, then last, then legacy run_dir/model.pt (or model.msgpack for JAX)."""
-    directory = Path(directory)
-    for name in ("model.pt", "model.msgpack"):
-        for sub in ("best_val", "last", ""):
-            path = directory / sub / name if sub else directory / name
-            if path.is_file():
-                return path
-    raise FileNotFoundError(f"No ACT weights under {directory}")
+        next_action = self._action_queue.popleft()
+        return self.policy.snap_gripper(next_action)
