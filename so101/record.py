@@ -1,328 +1,306 @@
-"""Teleop record loop: leader actions, follower state + RGB, custom dataset."""
+"""Teleoperation episode recording for SO-101 with ZMQ timestamp skew gating."""
 
 from __future__ import annotations
 
+import argparse
+import json
+import logging
 import time
-from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
 
+import cv2
 import numpy as np
 
-from so101.dataset import JOINT_NAMES, EpisodeWriter, SO101Dataset
-from so101.hardware import action_dict_from_qpos, qpos_from_obs, rgb_from_obs
-from so101.keys import KeySource
+from so101.zmq_rgbd import LatestZMQRGBD
+
+logger = logging.getLogger(__name__)
 
 
-def _busy_wait(elapsed: float, fps: int, sleep: Callable[[float], None]) -> None:
-    leftover = (1.0 / fps) - elapsed
-    if leftover > 0:
-        sleep(leftover)
+@dataclass
+class SyncMetrics:
+    """Tracks frame synchronization and drop statistics across an episode."""
+
+    total_ticks: int = 0
+    recorded_ticks: int = 0
+    dropped_ticks: int = 0
+    warned_high_drop: bool = False
+
+    @property
+    def drop_rate(self) -> float:
+        if self.total_ticks == 0:
+            return 0.0
+        return self.dropped_ticks / self.total_ticks
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_ticks": self.total_ticks,
+            "recorded_ticks": self.recorded_ticks,
+            "dropped_ticks": self.dropped_ticks,
+            "drop_rate": round(self.drop_rate, 4),
+        }
 
 
-def _resolve_record_home(dataset: SO101Dataset) -> np.ndarray | None:
-    """Prefer protocol home_qpos, else mean of episode start poses."""
-    from so101.config import project_root
-    from so101.home import mean_start_qpos
+@dataclass
+class EpisodeData:
+    """In-memory buffer for one recorded episode."""
 
-    proto = project_root() / "config" / "eval" / "bag_clip_in_bowl.yaml"
-    if proto.is_file():
-        try:
-            from so101.eval_protocol import load_protocol
+    episode_index: int
+    task: str
+    fps: int
+    timestamps_ms: list[float] = field(default_factory=list)
+    states: list[np.ndarray] = field(default_factory=list)
+    actions: list[np.ndarray] = field(default_factory=list)
+    images: dict[str, list[np.ndarray]] = field(default_factory=dict)
+    depths: dict[str, list[np.ndarray]] = field(default_factory=dict)
 
-            loaded = load_protocol(proto)
-            if loaded.home_qpos:
-                return np.asarray(loaded.home_qpos, dtype=np.float32)
-        except Exception:
-            pass
-    if dataset.meta.episode_count > 0:
-        try:
-            return mean_start_qpos(dataset)
-        except Exception:
-            return None
-    return None
+    def append_step(
+        self,
+        ts_ms: float,
+        state: np.ndarray,
+        action: np.ndarray,
+        rgb_dict: dict[str, np.ndarray],
+        depth_dict: dict[str, np.ndarray],
+    ) -> None:
+        self.timestamps_ms.append(float(ts_ms))
+        self.states.append(np.asarray(state, dtype=np.float32).copy())
+        self.actions.append(np.asarray(action, dtype=np.float32).copy())
+        for cam_name, rgb in rgb_dict.items():
+            self.images.setdefault(cam_name, []).append(rgb)
+        for cam_name, depth in depth_dict.items():
+            self.depths.setdefault(cam_name, []).append(depth)
 
-
-def _park_follower_home(
-    follower: Any,
-    home_qpos: np.ndarray | None,
-    *,
-    sleep: Callable[[float], None],
-) -> None:
-    if home_qpos is None:
-        print("No home pose available — holding current joints until cameras recover.", flush=True)
-        return
-    from so101.home import interpolate_to_qpos
-
-    print("Stale camera frame — slowly returning follower to home…", flush=True)
-    try:
-        interpolate_to_qpos(follower, home_qpos, n_steps=80, dt=0.04, sleep=sleep)
-        print("Follower at home. Waiting for fresh ZMQ frames…", flush=True)
-    except Exception as exc:  # noqa: BLE001 — keep session alive
-        print(f"Home park failed ({exc}); waiting for cameras anyway.", flush=True)
+    def __len__(self) -> int:
+        return len(self.actions)
 
 
-def _wait_for_observation(
-    follower: Any,
-    *,
-    sleep: Callable[[float], None],
-    home_qpos: np.ndarray | None,
-    retries: int = 120,
-    pause_s: float = 0.05,
-) -> tuple[Any, bool]:
-    """Return ``(obs, did_park)``. Parks to home once on the first stale frame."""
-    parked = False
-    last: BaseException | None = None
-    for attempt in range(max(1, retries)):
-        try:
-            return follower.get_observation(), parked
-        except TimeoutError as e:
-            last = e
-            if not parked:
-                _park_follower_home(follower, home_qpos, sleep=sleep)
-                parked = True
-            if attempt + 1 >= retries:
-                break
-            if (attempt + 1) % 20 == 0:
-                print(
-                    f"Still waiting for fresh ZMQ ({e}) — retry {attempt + 1}/{retries}",
-                    flush=True,
-                )
-            sleep(pause_s)
-    assert last is not None
-    raise last
+def save_episode_to_disk(
+    dataset_dir: Path,
+    episode: EpisodeData,
+    sync_metrics: SyncMetrics,
+) -> Path:
+    """Persist episode arrays, RGB frames, uint16 depth PNGs, and metadata."""
+    ep_dir = dataset_dir / f"episode_{episode.episode_index:06d}"
+    ep_dir.mkdir(parents=True, exist_ok=True)
+
+    np.savez_compressed(
+        ep_dir / "proprio.npz",
+        timestamps_ms=np.asarray(episode.timestamps_ms, dtype=np.float64),
+        observation_state=np.stack(episode.states, axis=0),
+        action=np.stack(episode.actions, axis=0),
+    )
+
+    for cam_name, frames in episode.images.items():
+        cam_dir = ep_dir / "images" / cam_name
+        cam_dir.mkdir(parents=True, exist_ok=True)
+        for idx, rgb in enumerate(frames):
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            cv2.imwrite(str(cam_dir / f"{idx:06d}.jpg"), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+
+    for cam_name, frames in episode.depths.items():
+        depth_dir = ep_dir / "depths" / cam_name
+        depth_dir.mkdir(parents=True, exist_ok=True)
+        for idx, depth_u16 in enumerate(frames):
+            cv2.imwrite(str(depth_dir / f"{idx:06d}.png"), np.asarray(depth_u16, dtype=np.uint16))
+
+    meta = {
+        "episode_index": episode.episode_index,
+        "task": episode.task,
+        "fps": episode.fps,
+        "num_frames": len(episode),
+        "rgb_keys": sorted(episode.images.keys()),
+        "depth_keys": sorted(episode.depths.keys()),
+        "sync": sync_metrics.to_dict(),
+    }
+    (ep_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return ep_dir
 
 
-def run_record_loop(
-    *,
-    dataset: SO101Dataset,
+def record_single_episode(
     follower: Any,
     leader: Any,
-    camera_name: str | None = None,
-    camera_names: list[str] | None = None,
-    fps: int,
-    keys: KeySource,
-    num_episodes: int | None = None,
-    depth_source: Any | None = None,
-    depth_camera_name: str = "wrist",
-    depth_camera_names: list[str] | None = None,
-    home_qpos: np.ndarray | None = None,
-    sleep: Callable[[float], None] = time.sleep,
-) -> int:
-    """Record until num_episodes are saved (or until q). Returns saved count."""
-    names = list(camera_names) if camera_names else [str(camera_name)]
-    depth_names = list(depth_camera_names) if depth_camera_names else (
-        list(dataset.meta.depth_names()) if dataset.meta.use_depth else []
+    zmq_client: LatestZMQRGBD,
+    episode_index: int,
+    task: str = "so101_bag_clip_bowl",
+    rgb_keys: list[str] | None = None,
+    depth_keys: list[str] | None = None,
+    fps: int = 50,
+    max_steps: int = 1500,
+    max_skew_ms: float = 25.0,
+    max_age_ms: float = 90.0,
+    clip_range_mm: tuple[int, int] | None = (70, 500),
+    stop_requested: Callable[[], bool] | None = None,
+) -> tuple[EpisodeData, SyncMetrics]:
+    """Run one teleoperation recording episode gated by ZMQ timestamp alignment.
+
+    Reads leader action -> commands follower -> reads follower proprioception ->
+    stamps t_proprio_ms -> queries LatestZMQRGBD.latest_synced_bundle(...).
+    Any control tick where RGB or depth streams are missing, older than max_age_ms,
+    or skewed by more than max_skew_ms is skipped rather than written misaligned.
+    """
+    rgb_keys = rgb_keys if rgb_keys is not None else ["overhead", "wrist"]
+    depth_keys = depth_keys if depth_keys is not None else ["wrist"]
+
+    dt_s = 1.0 / max(fps, 1)
+    episode = EpisodeData(episode_index=episode_index, task=task, fps=fps)
+    metrics = SyncMetrics()
+
+    # Ensure depth stream is live before starting episode countdown
+    for d_key in depth_keys:
+        zmq_client.wait_for_depth(d_key, timeout_s=15.0)
+
+    logger.info(
+        "Recording episode %d (task=%r, fps=%d, rgb=%s, depth=%s, max_skew=%.1fms, max_age=%.1fms)",
+        episode_index,
+        task,
+        fps,
+        rgb_keys,
+        depth_keys,
+        max_skew_ms,
+        max_age_ms,
     )
-    if not depth_names and dataset.meta.use_depth:
-        depth_names = [depth_camera_name]
-    if home_qpos is None:
-        home_qpos = _resolve_record_home(dataset)
-    saved = 0
-    phase = "record"
-    index = dataset.next_episode_index()
-    from so101.dataset.tags import collection_tags
 
-    tags = collection_tags()
-    writer = EpisodeWriter(dataset, index, tags=tags)
-    print(f"Recording episode {index:06d}  n=save  r=redo  q=quit", flush=True)
-
-    while True:
-        t0 = time.perf_counter()
-        try:
-            obs, did_park = _wait_for_observation(follower, sleep=sleep, home_qpos=home_qpos)
-        except TimeoutError:
-            if phase == "record":
-                writer.abort()
-                print(
-                    f"Quit: cameras stayed stale; discarded unfinished episode {index:06d}",
-                    flush=True,
-                )
-            else:
-                print("Quit: cameras stayed stale during reset.", flush=True)
+    for _ in range(max_steps):
+        if stop_requested is not None and stop_requested():
             break
-        if did_park and phase == "record":
-            # Drop any frames captured before the stall; restart the same index.
-            writer.abort()
-            writer = EpisodeWriter(dataset, index, tags=tags)
-            print(
-                f"Camera stall — discarded in-progress episode {index:06d}; "
-                "recording restarts when you continue teleop (n=save r=redo q=quit)",
-                flush=True,
-            )
-        action = leader.get_action()
-        sent = follower.send_action(action)
-        depths: dict[str, np.ndarray] | None = None
-        if dataset.meta.use_depth and depth_source is not None:
-            depths = {}
-            for dname in depth_names:
-                z = depth_source.latest_depth(dname)
-                if z is None and phase == "record":
-                    z = depth_source.wait_for_depth(dname, timeout_s=2.0)
-                if z is not None:
-                    depths[dname] = z
-        if phase == "record":
-            if dataset.meta.use_depth:
-                if depth_source is None:
-                    raise RuntimeError("depth_source required when recording with use_depth")
-                if depths is None or any(n not in depths for n in depth_names):
-                    raise RuntimeError(f"No depth frame yet for {depth_names!r}")
-            writer.add_frame(
-                state=qpos_from_obs(obs),
-                action=qpos_from_obs(sent if sent is not None else action),
-                timestamp=time.time(),
-                images={name: rgb_from_obs(obs, name) for name in names},
-                depths=depths,
-            )
-            from so101.live_viz import publish_live_joints
 
-            publish_live_joints(
-                qpos_from_obs(obs),
-                qpos_from_obs(sent if sent is not None else action),
-            )
-        key = keys.poll()
-        if phase == "record":
-            if key == "n":
-                writer.save()
-                saved += 1
-                print(f"Saved episode {index:06d} ({saved} total)", flush=True)
-                if num_episodes is not None and saved >= num_episodes:
-                    break
-                phase = "reset"
-                print("Reset the scene, then press n for the next episode (q to stop)", flush=True)
-            elif key == "r":
-                writer.abort()
-                writer = EpisodeWriter(dataset, index, tags=tags)
-                print(f"Redo episode {index:06d}", flush=True)
-            elif key == "q":
-                writer.abort()
-                print("Quit without saving the current episode", flush=True)
-                break
-        else:
-            if key == "n":
-                index = dataset.next_episode_index()
-                writer = EpisodeWriter(dataset, index, tags=tags)
-                phase = "record"
-                print(f"Recording episode {index:06d}  n=save  r=redo  q=quit", flush=True)
-            elif key == "q":
-                print("Stopped after reset", flush=True)
-                break
-        _busy_wait(time.perf_counter() - t0, fps, sleep)
+        tick_start = time.monotonic()
 
-    return saved
+        # 1. Read leader joint targets and command follower
+        leader_action = np.asarray(leader.read_position(), dtype=np.float32)
+        follower.send_action(leader_action)
 
+        # 2. Read follower proprioception and stamp monotonic clock immediately
+        follower_state = np.asarray(follower.read_position(), dtype=np.float32)
+        t_proprio_ms = time.monotonic() * 1000.0
+        metrics.total_ticks += 1
 
-def record_from_env(
-    *,
-    dataset_name: str = "so101_bag_clip_bowl",
-    num_episodes: int = 50,
-    task: str = "Place bag clip in bowl",
-    confirm: bool = True,
-) -> int:
-    from so101.config import load_cameras, load_ports, project_root
-    from so101.dataset import DatasetMeta, compute_stats, write_stats
-    from so101.hardware import make_follower, make_leader
-    from so101.home import safe_power_down
-    from so101.keys import OperatorKeys
+        # 3. Require fresh, mutually aligned RGB + depth frames relative to proprioception
+        bundle = zmq_client.latest_synced_bundle(
+            rgb_keys=rgb_keys,
+            depth_keys=depth_keys,
+            ref_mono_ms=t_proprio_ms,
+            max_skew_ms=max_skew_ms,
+            max_age_ms=max_age_ms,
+            clip_range_mm=clip_range_mm,
+        )
 
-    ports = load_ports()
-    cameras = load_cameras()
-    cam0 = cameras[0]
-    names = [c.name for c in cameras]
-    use_depth = cam0.use_depth and cam0.backend == "zmq"
-    depth_names = [n for n in names if n in {"wrist", "base"}] if use_depth else []
-    if use_depth and not depth_names:
-        depth_names = [names[0]]
-    depth_name = depth_names[0] if depth_names else "wrist"
-    root = project_root() / "data" / "datasets" / dataset_name
-    fresh_meta = DatasetMeta(
-        name=dataset_name,
-        fps=cam0.fps,
-        joint_names=list(JOINT_NAMES),
-        camera_name=names[0],
-        camera_names=tuple(names),
-        camera_width=cam0.width,
-        camera_height=cam0.height,
-        task=task,
-        episode_count=0,
-        use_depth=use_depth,
-        depth_camera_name=depth_name,
-        depth_camera_names=tuple(depth_names),
-    )
-    if (root / "meta.json").is_file():
-        dataset = SO101Dataset(root)
-        if dataset.meta.episode_count == 0:
-            dataset = SO101Dataset.create(root, fresh_meta)
-            print(f"Reset empty dataset meta at {root} → cameras={list(names)} depth={use_depth}", flush=True)
-        else:
-            stored = list(dataset.meta.names())
-            if stored != names or bool(dataset.meta.use_depth) != bool(use_depth):
-                raise ValueError(
-                    f"Dataset at {root} has cameras={stored} use_depth={dataset.meta.use_depth} "
-                    f"but camera.env has cameras={names} use_depth={use_depth}. "
-                    "Delete the dataset folder or pick a new --dataset name before changing cameras."
+        if bundle is None:
+            metrics.dropped_ticks += 1
+            if (
+                metrics.total_ticks >= 25
+                and metrics.drop_rate > 0.05
+                and (not metrics.warned_high_drop or metrics.total_ticks % 100 == 0)
+            ):
+                metrics.warned_high_drop = True
+                logger.warning(
+                    "Episode %d: high ZMQ drop rate %.1f%% (%d/%d ticks dropped; "
+                    "max_skew=%.1fms, max_age=%.1fms). Verify Omen FPS or Ethernet link.",
+                    episode_index,
+                    metrics.drop_rate * 100.0,
+                    metrics.dropped_ticks,
+                    metrics.total_ticks,
+                    max_skew_ms,
+                    max_age_ms,
                 )
-            use_depth = dataset.meta.use_depth
-            depth_name = dataset.meta.depth_camera_name
-            depth_names = list(dataset.meta.depth_names())
-            names = stored
-            print(f"Resuming {root} with {dataset.meta.episode_count} episodes", flush=True)
-    else:
-        dataset = SO101Dataset.create(root, fresh_meta)
-    remaining = num_episodes - dataset.meta.episode_count
-    if remaining < 1:
-        print(f"Already have {dataset.meta.episode_count} episodes (target {num_episodes})")
-        return 0
+        else:
+            rgb_dict, depth_dict = bundle
+            episode.append_step(
+                ts_ms=t_proprio_ms,
+                state=follower_state,
+                action=leader_action,
+                rgb_dict=rgb_dict,
+                depth_dict=depth_dict,
+            )
+            metrics.recorded_ticks += 1
 
-    print("BOTH ARMS: follower + leader USB and 12V ON. Omen publisher must be running.")
-    print(f"Dataset {root}  this_run={remaining}  target={num_episodes}  task={task!r}")
-    print(f"Cameras: {', '.join(names)}  {cam0.width}x{cam0.height}@{cam0.fps}")
-    if use_depth:
-        print(f"Depth: {depth_names} uint16 from ZMQ (Omen publisher must not use --no-depth)")
-    print("Live preview: dashboard http://127.0.0.1:8080  (cameras, depth, joint graphs)", flush=True)
-    print("Keys n/r/q work in this terminal or on the dashboard Keys panel.", flush=True)
-    if confirm:
-        input("Confirm hardware, then press Enter (Ctrl-C to abort) ")
+        elapsed = time.monotonic() - tick_start
+        sleep_s = dt_s - elapsed
+        if sleep_s > 0:
+            time.sleep(sleep_s)
 
-    home_qpos = _resolve_record_home(dataset)
-    if home_qpos is not None:
-        print(f"Stale-cam home pose ready ({len(home_qpos)} joints)", flush=True)
+    logger.info(
+        "Episode %d complete: recorded=%d, dropped=%d (%.1f%% drop rate)",
+        episode_index,
+        metrics.recorded_ticks,
+        metrics.dropped_ticks,
+        metrics.drop_rate * 100.0,
+    )
+    return episode, metrics
 
-    follower = make_follower(ports, cameras, with_cameras=True)
-    leader = make_leader(ports)
-    follower.connect()
-    leader.connect()
-    depth_source = None
-    if use_depth:
-        from so101.zmq_rgbd import LatestZMQRGBD
 
-        depth_source = LatestZMQRGBD(cam0.zmq_host, cam0.zmq_port)
-        for dname in depth_names:
-            print(f"Waiting for depth {dname!r} from {cam0.zmq_host}:{cam0.zmq_port} ...", flush=True)
-            depth_source.wait_for_depth(dname, timeout_s=20.0)
-        print("Depth stream OK", flush=True)
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Record synchronized SO-101 demonstrations")
+    p.add_argument("--dataset-dir", type=Path, required=True)
+    p.add_argument("--task", default="so101_bag_clip_bowl")
+    p.add_argument("--num-episodes", type=int, default=1)
+    p.add_argument("--start-episode", type=int, default=0)
+    p.add_argument("--fps", type=int, default=50)
+    p.add_argument("--max-steps", type=int, default=1500)
+    p.add_argument("--zmq-host", default="192.168.2.2")
+    p.add_argument("--zmq-port", type=int, default=5555)
+    p.add_argument("--rgb-keys", default="overhead,wrist", help="Comma-separated RGB keys")
+    p.add_argument("--depth-keys", default="wrist", help="Comma-separated depth keys")
+    p.add_argument(
+        "--max-skew-ms",
+        type=float,
+        default=25.0,
+        help="Max allowed timestamp spread across cameras (ms)",
+    )
+    p.add_argument(
+        "--max-age-ms",
+        type=float,
+        default=90.0,
+        help="Max allowed age of frames relative to proprioception read (ms; ~90ms for 15 FPS Omen)",
+    )
+    return p.parse_args()
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    args = parse_args()
+
+    rgb_keys = [k.strip() for k in args.rgb_keys.split(",") if k.strip()]
+    depth_keys = [k.strip() for k in args.depth_keys.split(",") if k.strip()]
+
+    # Import hardware connectors lazily so library functions remain testable without serial ports
+    from so101.hardware import connect_follower, connect_leader
+
+    follower = connect_follower()
+    leader = connect_leader()
+    zmq_client = LatestZMQRGBD(host=args.zmq_host, port=args.zmq_port)
+
     try:
-        with OperatorKeys() as keys:
-            saved = run_record_loop(
-                dataset=dataset,
+        for offset in range(args.num_episodes):
+            ep_idx = args.start_episode + offset
+            input(f"\nPress Enter to start recording episode {ep_idx} (Ctrl+C to abort)...")
+            episode, metrics = record_single_episode(
                 follower=follower,
                 leader=leader,
-                camera_names=names,
-                fps=cam0.fps,
-                keys=keys,
-                num_episodes=remaining,
-                depth_source=depth_source,
-                depth_camera_name=depth_name,
-                depth_camera_names=depth_names,
-                home_qpos=home_qpos,
+                zmq_client=zmq_client,
+                episode_index=ep_idx,
+                task=args.task,
+                rgb_keys=rgb_keys,
+                depth_keys=depth_keys,
+                fps=args.fps,
+                max_steps=args.max_steps,
+                max_skew_ms=args.max_skew_ms,
+                max_age_ms=args.max_age_ms,
             )
+            if len(episode) == 0:
+                logger.error("Episode %d recorded 0 valid frames; skipping save.", ep_idx)
+                continue
+            saved_path = save_episode_to_disk(args.dataset_dir, episode, metrics)
+            logger.info("Saved episode %d to %s", ep_idx, saved_path)
+    except KeyboardInterrupt:
+        logger.info("Recording interrupted by user.")
     finally:
-        if depth_source is not None:
-            depth_source.close()
-        leader.disconnect()
-        safe_power_down(follower, home_qpos, sleep=time.sleep)
+        zmq_client.close()
         follower.disconnect()
+        leader.disconnect()
+    return 0
 
-    if dataset.meta.episode_count > 0:
-        write_stats(root, compute_stats(SO101Dataset(root)))
-        print(f"Wrote stats.json  episodes={dataset.meta.episode_count}")
-    return saved
+
+if __name__ == "__main__":
+    raise SystemExit(main())
