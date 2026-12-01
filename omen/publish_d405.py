@@ -2,7 +2,10 @@
 
 LeRobot / so101 on the Mac subscribes with type=zmq. Message shape:
   {"images": {"wrist": "<JPEG b64>", "overhead": "...", "base": "..."},
-   "depths": {"wrist": "<uint16 PNG b64>", "base": "..."}}
+   "depths": {"wrist": "<uint16 PNG b64>", "base": "..."},
+   "ts": <float epoch s>,
+   "ts_ms": <float epoch ms>,
+   "offline": [...]}
 
 Cameras are independent: if one disconnects, the others keep publishing. The
 publisher stays up and retries offline cameras until they reappear (no relaunch).
@@ -34,6 +37,8 @@ import zmq
 
 RETRY_S = 2.0
 GRAB_TIMEOUT_MS = 1000
+D405_MIN_MM = 70
+D405_MAX_MM = 500
 
 
 def parse_args() -> argparse.Namespace:
@@ -65,6 +70,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="RGB-only on base D405 (keeps wrist depth; helps dual-D405 USB bandwidth)",
     )
+    p.add_argument(
+        "--no-depth-filter",
+        action="store_true",
+        help="Disable RealSense spatial + hole-filling depth post-processing",
+    )
+    p.add_argument("--min-depth-mm", type=int, default=D405_MIN_MM, help="Clip depth below this (mm)")
+    p.add_argument("--max-depth-mm", type=int, default=D405_MAX_MM, help="Clip depth above this (mm)")
     p.add_argument(
         "--dump-dir",
         default="",
@@ -137,6 +149,7 @@ def open_webcam(index: int, width: int, height: int, fps: int) -> cv2.VideoCaptu
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, fps)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open webcam index {index}")
     return cap
@@ -157,6 +170,34 @@ def jpeg_b64(bgr: np.ndarray, quality: int) -> str:
     return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
+def build_depth_filters() -> tuple[rs.spatial_filter, rs.hole_filling_filter]:
+    spatial = rs.spatial_filter()
+    spatial.set_option(rs.option.filter_magnitude, 2.0)
+    spatial.set_option(rs.option.filter_smooth_alpha, 0.5)
+    spatial.set_option(rs.option.filter_smooth_delta, 20.0)
+    spatial.set_option(rs.option.holes_fill, 0)
+    hole_filling = rs.hole_filling_filter(1)
+    return spatial, hole_filling
+
+
+def clean_depth_u16(
+    depth_u16: np.ndarray,
+    depth_scale_m: float = 0.001,
+    min_mm: int = D405_MIN_MM,
+    max_mm: int = D405_MAX_MM,
+) -> np.ndarray:
+    """Convert raw RealSense Z16 units to uint16 mm and zero out [min_mm, max_mm] outliers."""
+    raw = np.asarray(depth_u16, dtype=np.float32)
+    scale_to_mm = depth_scale_m * 1000.0
+    if abs(scale_to_mm - 1.0) > 1e-4:
+        mm = np.rint(raw * scale_to_mm).astype(np.uint16)
+    else:
+        mm = np.asarray(depth_u16, dtype=np.uint16).copy()
+    if min_mm > 0 or max_mm > 0:
+        mm[(mm < min_mm) | (mm > max_mm)] = 0
+    return mm
+
+
 @dataclass
 class D405Stream:
     name: str
@@ -164,6 +205,11 @@ class D405Stream:
     pipeline: rs.pipeline
     align: rs.align | None
     with_depth: bool
+    depth_scale_m: float = 0.001
+    spatial_filter: rs.spatial_filter | None = None
+    hole_filter: rs.hole_filling_filter | None = None
+    min_depth_mm: int = D405_MIN_MM
+    max_depth_mm: int = D405_MAX_MM
 
 
 @dataclass
@@ -175,6 +221,9 @@ class CamSlot:
     serial: str = ""
     webcam_index: int = -1
     with_depth: bool = False
+    filter_depth: bool = True
+    min_depth_mm: int = D405_MIN_MM
+    max_depth_mm: int = D405_MAX_MM
     width: int = 640
     height: int = 480
     fps: int = 15
@@ -196,6 +245,9 @@ def start_d405(
     fps: int,
     *,
     with_depth: bool,
+    filter_depth: bool = True,
+    min_depth_mm: int = D405_MIN_MM,
+    max_depth_mm: int = D405_MAX_MM,
 ) -> D405Stream:
     pipeline = rs.pipeline()
     cfg = rs.config()
@@ -207,9 +259,34 @@ def start_d405(
     profile = pipeline.start(cfg)
     device = profile.get_device()
     got = device.get_info(rs.camera_info.serial_number)
-    print(f"D405 {name!r} serial={got} depth={'on' if with_depth else 'off'}", flush=True)
+    depth_scale_m = 0.001
+    spatial_filter = None
+    hole_filter = None
+    if with_depth:
+        try:
+            depth_scale_m = float(device.first_depth_sensor().get_depth_scale())
+        except Exception:
+            depth_scale_m = 0.001
+        if filter_depth:
+            spatial_filter, hole_filter = build_depth_filters()
+    print(
+        f"D405 {name!r} serial={got} depth={'on' if with_depth else 'off'} "
+        f"scale={depth_scale_m:.6f}m filter={'on' if spatial_filter else 'off'}",
+        flush=True,
+    )
     align = rs.align(rs.stream.color) if with_depth else None
-    return D405Stream(name=name, serial=got, pipeline=pipeline, align=align, with_depth=with_depth)
+    return D405Stream(
+        name=name,
+        serial=got,
+        pipeline=pipeline,
+        align=align,
+        with_depth=with_depth,
+        depth_scale_m=depth_scale_m,
+        spatial_filter=spatial_filter,
+        hole_filter=hole_filter,
+        min_depth_mm=min_depth_mm,
+        max_depth_mm=max_depth_mm,
+    )
 
 
 def stop_d405(stream: D405Stream | None) -> None:
@@ -233,7 +310,17 @@ def grab_d405(stream: D405Stream, timeout_ms: int = GRAB_TIMEOUT_MS) -> tuple[np
     if stream.align is not None:
         depth = frames.get_depth_frame()
         if depth:
-            depth_u16 = np.asanyarray(depth.get_data())
+            if stream.spatial_filter is not None:
+                depth = stream.spatial_filter.process(depth)
+            if stream.hole_filter is not None:
+                depth = stream.hole_filter.process(depth)
+            raw_u16 = np.asanyarray(depth.get_data())
+            depth_u16 = clean_depth_u16(
+                raw_u16,
+                depth_scale_m=stream.depth_scale_m,
+                min_mm=stream.min_depth_mm,
+                max_mm=stream.max_depth_mm,
+            )
     return bgr, depth_u16
 
 
@@ -273,6 +360,9 @@ def try_connect(slot: CamSlot, *, retry_s: float, force: bool = False) -> bool:
                 slot.height,
                 slot.fps,
                 with_depth=slot.with_depth,
+                filter_depth=slot.filter_depth,
+                min_depth_mm=slot.min_depth_mm,
+                max_depth_mm=slot.max_depth_mm,
             )
         else:
             if slot.cap is not None:
@@ -357,6 +447,7 @@ def main() -> int:
     wrist_serial = (args.wrist_serial or args.serial or "").strip()
     base_serial = (args.base_serial or "").strip()
     with_depth = not args.no_depth
+    filter_depth = not args.no_depth_filter
     retry_s = float(args.retry_s)
 
     if not base_serial:
@@ -379,6 +470,9 @@ def main() -> int:
             name=args.camera_name,
             serial=wrist_serial,
             with_depth=with_depth,
+            filter_depth=filter_depth,
+            min_depth_mm=args.min_depth_mm,
+            max_depth_mm=args.max_depth_mm,
             width=args.width,
             height=args.height,
             fps=args.fps,
@@ -397,6 +491,9 @@ def main() -> int:
                 name=args.base_name,
                 serial=base_serial,
                 with_depth=with_depth and not args.base_no_depth,
+                filter_depth=filter_depth,
+                min_depth_mm=args.min_depth_mm,
+                max_depth_mm=args.max_depth_mm,
                 width=args.width,
                 height=args.height,
                 fps=args.fps,
@@ -430,6 +527,8 @@ def main() -> int:
 
     ctx = zmq.Context.instance()
     sock = ctx.socket(zmq.PUB)
+    sock.setsockopt(zmq.SNDHWM, 2)
+    sock.setsockopt(zmq.LINGER, 0)
     try:
         sock.bind(f"tcp://{args.bind}:{args.port}")
     except zmq.ZMQError as e:
@@ -474,15 +573,20 @@ def main() -> int:
                 if depth_u16 is not None:
                     depths[slot.name] = depth_png_b64(depth_u16)
 
+            now_s = time.time()
             payload: dict[str, object] = {
                 "images": images,
-                "ts": time.time(),
+                "ts": now_s,
+                "ts_ms": now_s * 1000.0,
                 "offline": offline_now,
             }
             if depths:
                 payload["depths"] = depths
             # Always publish so the Mac link stays alive even if every cam is down.
-            sock.send_string(json.dumps(payload))
+            try:
+                sock.send_string(json.dumps(payload), flags=zmq.NOBLOCK)
+            except zmq.Again:
+                pass
 
             if dump and images and frame_i % max(1, args.dump_every) == 0:
                 for name, b64 in images.items():
