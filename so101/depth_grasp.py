@@ -1,352 +1,272 @@
-"""Metric wrist-depth grasp assist + blob tracking + gripper stall detect."""
+"""RealSense D405 depth-assisted grasp controller with pre-grasp standoff
+and smooth sigmoid authority blending.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-from so101.dataset.schema import JOINT_NAMES
+import yaml
 
 
 @dataclass
-class DepthGraspConfig:
-    """Tune for keys-on-table with D405 wrist cam (mm)."""
+class HybridGraspConfig:
+    camera_key: str = "wrist"
+    min_valid_m: float = 0.07
+    max_valid_m: float = 0.50
+    roi_norm: tuple[float, float, float, float] = (0.35, 0.70, 0.35, 0.65)
+    depth_percentile: float = 20.0
+    min_valid_pixels: int = 40
 
-    enabled: bool = True
-    roi_frac: float = 0.3
-    enter_mm: float = 180.0
-    target_mm: float = 95.0
-    exit_mm: float = 280.0
-    tol_mm: float = 15.0
-    min_mm: float = 40.0
-    max_mm: float = 2000.0
-    gain_deg_per_mm: float = 0.08
-    vertical_joints: tuple[str, ...] = ("shoulder_lift", "elbow_flex")
-    # Positive sign: increase joint when object is farther than target (depth > target).
-    joint_signs: dict[str, float] = field(
-        default_factory=lambda: {"shoulder_lift": 1.0, "elbow_flex": 1.0}
+    standoff_min_m: float = 0.10
+    standoff_max_m: float = 0.14
+    engage_dist_m: float = 0.13
+    blind_zone_m: float = 0.05
+
+    sigmoid_slope: float = 60.0
+    alpha_ema: float = 0.35
+    disengage_dist_m: float = 0.20
+
+    shoulder_lift_idx: int = 1
+    elbow_flex_idx: int = 2
+    wrist_flex_idx: int = 3
+    gripper_idx: int = 5
+
+    descent_gain_lift: float = 0.012
+    descent_gain_elbow: float = -0.010
+    descent_gain_wrist: float = 0.004
+    max_joint_delta_rad: float = 0.03
+
+    close_dist_m: float = 0.078
+    close_hold_steps: int = 15
+    gripper_open_value: float = 1.0
+    gripper_closed_value: float = 0.0
+
+
+def load_hybrid_grasp_config(path: str | Path) -> HybridGraspConfig:
+    """Load ``config/hybrid_grasp.yaml`` into a ``HybridGraspConfig``."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    d = raw.get("depth", {})
+    s = raw.get("standoff", {})
+    b = raw.get("blending", {})
+    g = raw.get("grasp_controller", {})
+
+    roi = d.get("roi_norm", [0.35, 0.70, 0.35, 0.65])
+    return HybridGraspConfig(
+        camera_key=str(d.get("camera_key", "wrist")),
+        min_valid_m=float(d.get("min_valid_m", 0.07)),
+        max_valid_m=float(d.get("max_valid_m", 0.50)),
+        roi_norm=(float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])),
+        depth_percentile=float(d.get("depth_percentile", 20.0)),
+        min_valid_pixels=int(d.get("min_valid_pixels", 40)),
+        standoff_min_m=float(s.get("min_m", 0.10)),
+        standoff_max_m=float(s.get("max_m", 0.14)),
+        engage_dist_m=float(s.get("engage_dist_m", 0.13)),
+        blind_zone_m=float(s.get("blind_zone_m", 0.05)),
+        sigmoid_slope=float(b.get("sigmoid_slope", 60.0)),
+        alpha_ema=float(b.get("alpha_ema", 0.35)),
+        disengage_dist_m=float(b.get("disengage_dist_m", 0.20)),
+        shoulder_lift_idx=int(g.get("shoulder_lift_idx", 1)),
+        elbow_flex_idx=int(g.get("elbow_flex_idx", 2)),
+        wrist_flex_idx=int(g.get("wrist_flex_idx", 3)),
+        gripper_idx=int(g.get("gripper_idx", 5)),
+        descent_gain_lift=float(g.get("descent_gain_lift", 0.012)),
+        descent_gain_elbow=float(g.get("descent_gain_elbow", -0.010)),
+        descent_gain_wrist=float(g.get("descent_gain_wrist", 0.004)),
+        max_joint_delta_rad=float(g.get("max_joint_delta_rad", 0.03)),
+        close_dist_m=float(g.get("close_dist_m", 0.078)),
+        close_hold_steps=int(g.get("close_hold_steps", 15)),
+        gripper_open_value=float(g.get("gripper_open_value", 1.0)),
+        gripper_closed_value=float(g.get("gripper_closed_value", 0.0)),
     )
-    max_delta_deg: float = 4.0
-    close_gripper: bool = True
-    gripper_closed: float = 15.0
-    hold_close_frames: int = 8
-    # Nearest-depth blob tracking (image X → lateral joints).
-    track_enabled: bool = True
-    track_roi_frac: float = 0.7
-    track_band_mm: float = 40.0
-    gain_deg_per_norm: float = 8.0
-    lateral_joints: tuple[str, ...] = ("shoulder_pan",)
-    lateral_signs: dict[str, float] = field(default_factory=lambda: {"shoulder_pan": 1.0})
-    # Grasp held? gripper position residual after close (no extra sensor).
-    detect_grasp: bool = True
-    stall_gap: float = 4.0
-    gripper_open: float = 55.0
-    retry_on_miss: int = 1
-    depth_confirm: bool = False
-    depth_confirm_tol_mm: float = 25.0
-    # While idle with a visible blob (med <= exit_mm), scale base arm deltas
-    # toward current state so ACT cannot overshoot before enter_mm. 1.0 = off.
-    approach_dampen: float = 1.0
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> DepthGraspConfig:
-        fields = cls.__dataclass_fields__
-        kwargs: dict[str, Any] = {}
-        for k, v in data.items():
-            if k not in fields:
-                continue
-            if k in {"vertical_joints", "lateral_joints"}:
-                kwargs[k] = tuple(str(x) for x in v)
-            elif k in {"joint_signs", "lateral_signs"}:
-                kwargs[k] = {str(a): float(b) for a, b in dict(v).items()}
-            else:
-                kwargs[k] = v
-        return cls(**kwargs)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "enabled": self.enabled,
-            "roi_frac": self.roi_frac,
-            "enter_mm": self.enter_mm,
-            "target_mm": self.target_mm,
-            "exit_mm": self.exit_mm,
-            "tol_mm": self.tol_mm,
-            "min_mm": self.min_mm,
-            "max_mm": self.max_mm,
-            "gain_deg_per_mm": self.gain_deg_per_mm,
-            "vertical_joints": list(self.vertical_joints),
-            "joint_signs": dict(self.joint_signs),
-            "max_delta_deg": self.max_delta_deg,
-            "close_gripper": self.close_gripper,
-            "gripper_closed": self.gripper_closed,
-            "hold_close_frames": self.hold_close_frames,
-            "track_enabled": self.track_enabled,
-            "track_roi_frac": self.track_roi_frac,
-            "track_band_mm": self.track_band_mm,
-            "gain_deg_per_norm": self.gain_deg_per_norm,
-            "lateral_joints": list(self.lateral_joints),
-            "lateral_signs": dict(self.lateral_signs),
-            "detect_grasp": self.detect_grasp,
-            "stall_gap": self.stall_gap,
-            "gripper_open": self.gripper_open,
-            "retry_on_miss": self.retry_on_miss,
-            "depth_confirm": self.depth_confirm,
-            "depth_confirm_tol_mm": self.depth_confirm_tol_mm,
-            "approach_dampen": self.approach_dampen,
-        }
 
 
-def median_roi_depth_mm(
-    depth_u16: np.ndarray,
-    *,
-    roi_frac: float = 0.3,
-    min_mm: float = 40.0,
-    max_mm: float = 2000.0,
-) -> float | None:
-    """Median depth (mm) in a centered ROI; None if no valid pixels."""
-    z = np.asarray(depth_u16)
-    if z.ndim != 2:
-        raise ValueError(f"depth must be HxW, got {z.shape}")
-    h, w = z.shape
-    rf = float(np.clip(roi_frac, 0.05, 1.0))
-    rh, rw = max(1, int(h * rf)), max(1, int(w * rf))
-    y0 = (h - rh) // 2
-    x0 = (w - rw) // 2
-    patch = z[y0 : y0 + rh, x0 : x0 + rw].astype(np.float32)
-    valid = patch[(patch >= min_mm) & (patch <= max_mm)]
-    if valid.size == 0:
-        return None
-    return float(np.median(valid))
+def extract_target_depth_m(
+    depth_u16: np.ndarray | None,
+    cfg: HybridGraspConfig,
+) -> tuple[float | None, int]:
+    """Return robust target distance in meters from the wrist D405 ROI and valid pixel count."""
+    if depth_u16 is None or depth_u16.size == 0:
+        return None, 0
+
+    h, w = depth_u16.shape[:2]
+    y0 = max(0, min(h - 1, int(round(cfg.roi_norm[0] * h))))
+    y1 = max(y0 + 1, min(h, int(round(cfg.roi_norm[1] * h))))
+    x0 = max(0, min(w - 1, int(round(cfg.roi_norm[2] * w))))
+    x1 = max(x0 + 1, min(w, int(round(cfg.roi_norm[3] * w))))
+
+    roi_m = depth_u16[y0:y1, x0:x1].astype(np.float32) * 1e-3
+    valid = roi_m[(roi_m >= cfg.min_valid_m) & (roi_m <= cfg.max_valid_m)]
+    if valid.size < cfg.min_valid_pixels:
+        return None, int(valid.size)
+
+    return float(np.percentile(valid, cfg.depth_percentile)), int(valid.size)
 
 
-def nearest_depth_blob(
-    depth_u16: np.ndarray,
-    *,
-    roi_frac: float = 0.7,
-    min_mm: float = 40.0,
-    max_mm: float = 2000.0,
-    band_mm: float = 40.0,
-) -> tuple[float, float, float] | None:
-    """Nearest valid depth cluster in a centered ROI.
-
-    Returns ``(offset_x, offset_y, depth_mm)`` where offsets are normalized to
-    roughly [-1, 1] relative to the full image center (right/down positive),
-    or ``None`` if no valid pixels.
-    """
-    z = np.asarray(depth_u16)
-    if z.ndim != 2:
-        raise ValueError(f"depth must be HxW, got {z.shape}")
-    h, w = z.shape
-    rf = float(np.clip(roi_frac, 0.05, 1.0))
-    rh, rw = max(1, int(h * rf)), max(1, int(w * rf))
-    y0 = (h - rh) // 2
-    x0 = (w - rw) // 2
-    patch = z[y0 : y0 + rh, x0 : x0 + rw].astype(np.float32)
-    valid = (patch >= min_mm) & (patch <= max_mm)
-    if not np.any(valid):
-        return None
-    z_min = float(patch[valid].min())
-    blob = valid & (patch <= z_min + max(float(band_mm), 1.0))
-    ys, xs = np.nonzero(blob)
-    if ys.size == 0:
-        return None
-    cy = float(ys.mean()) + y0
-    cx = float(xs.mean()) + x0
-    depth = float(np.median(patch[blob]))
-    # Normalize by half-width/height so ±1 ≈ image edge.
-    offset_x = (cx - (w - 1) * 0.5) / max(w * 0.5, 1.0)
-    offset_y = (cy - (h - 1) * 0.5) / max(h * 0.5, 1.0)
-    return float(offset_x), float(offset_y), depth
+def compute_sigmoid_alpha(
+    wrist_depth_m: float,
+    engage_dist_m: float = 0.13,
+    slope: float = 60.0,
+    blind_zone_m: float = 0.05,
+) -> float:
+    """Compute smooth sigmoid blend weight alpha(d) in [0, 1]."""
+    if wrist_depth_m <= blind_zone_m:
+        return 1.0
+    z = float(np.clip(slope * (wrist_depth_m - engage_dist_m), -60.0, 60.0))
+    return float(1.0 / (1.0 + np.exp(z)))
 
 
-def gripper_stall_held(
-    measured: float,
-    commanded_closed: float,
-    *,
-    stall_gap: float,
-) -> bool:
-    """True when the jaw stops short of the closed command (object in fingers)."""
-    return abs(float(measured) - float(commanded_closed)) >= float(stall_gap)
+def blend_hybrid_action(
+    policy_action: np.ndarray,
+    depth_grasp_action: np.ndarray,
+    wrist_depth_m: float,
+    engage_dist_m: float = 0.13,
+    slope: float = 60.0,
+    blind_zone_m: float = 0.05,
+) -> np.ndarray:
+    """Smoothly transfer control from learned policy to D405 depth controller."""
+    alpha = compute_sigmoid_alpha(
+        wrist_depth_m=wrist_depth_m,
+        engage_dist_m=engage_dist_m,
+        slope=slope,
+        blind_zone_m=blind_zone_m,
+    )
+    pol = np.asarray(policy_action, dtype=np.float32)
+    dep = np.asarray(depth_grasp_action, dtype=np.float32)
+    return (1.0 - alpha) * pol + alpha * dep
 
 
 class DepthGraspController:
-    """State machine: idle → grasping → closing → done (until reset)."""
+    """Stateful pre-grasp standoff + smooth sigmoid depth-descent controller."""
 
-    def __init__(self, cfg: DepthGraspConfig | None = None) -> None:
-        self.cfg = cfg or DepthGraspConfig()
-        self.phase: str = "idle"
-        self._close_left: int = 0
-        self._retries_left: int = max(0, int(self.cfg.retry_on_miss))
-        self.last_depth_mm: float | None = None
-        self.last_offset_xy: tuple[float, float] | None = None
-        self.grasp_held: bool | None = None
-        self.last_gripper_residual: float | None = None
+    def __init__(self, cfg: HybridGraspConfig) -> None:
+        self.cfg = cfg
+        self._engaged: bool = False
+        self._closing: bool = False
+        self._close_steps: int = 0
+        self._alpha_smooth: float = 0.0
+        self._last_valid_depth_m: float | None = None
 
     def reset(self) -> None:
-        self.phase = "idle"
-        self._close_left = 0
-        self._retries_left = max(0, int(self.cfg.retry_on_miss))
-        self.last_depth_mm = None
-        self.last_offset_xy = None
-        self.grasp_held = None
-        self.last_gripper_residual = None
+        self._engaged = False
+        self._closing = False
+        self._close_steps = 0
+        self._alpha_smooth = 0.0
+        self._last_valid_depth_m = None
 
-    def override(
+    def _analytic_grasp_action(
         self,
-        action: np.ndarray,
+        state: np.ndarray,
+        policy_action: np.ndarray,
+        depth_m: float,
+    ) -> np.ndarray:
+        """Compute analytic depth-descent and jaw-closure joint targets."""
+        cfg = self.cfg
+        target = np.asarray(policy_action, dtype=np.float32).copy()
+        cur = np.asarray(state, dtype=np.float32)
+
+        # Hold XY/pan alignment from policy while driving smooth Z descent toward close_dist_m
+        dist_err = max(0.0, depth_m - cfg.close_dist_m)
+        scale = min(1.0, dist_err / max(cfg.standoff_max_m - cfg.close_dist_m, 1e-3))
+
+        if not self._closing:
+            d_lift = np.clip(cfg.descent_gain_lift * scale, -cfg.max_joint_delta_rad, cfg.max_joint_delta_rad)
+            d_elbow = np.clip(cfg.descent_gain_elbow * scale, -cfg.max_joint_delta_rad, cfg.max_joint_delta_rad)
+            d_wrist = np.clip(cfg.descent_gain_wrist * scale, -cfg.max_joint_delta_rad, cfg.max_joint_delta_rad)
+
+            target[cfg.shoulder_lift_idx] = cur[cfg.shoulder_lift_idx] + d_lift
+            target[cfg.elbow_flex_idx] = cur[cfg.elbow_flex_idx] + d_elbow
+            target[cfg.wrist_flex_idx] = cur[cfg.wrist_flex_idx] + d_wrist
+            target[cfg.gripper_idx] = cfg.gripper_open_value
+        else:
+            # Hold arm pose steady while jaws close firmly on the bag clip
+            target[: cfg.gripper_idx] = cur[: cfg.gripper_idx]
+            target[cfg.gripper_idx] = cfg.gripper_closed_value
+
+        return target
+
+    def step(
+        self,
+        policy_action: np.ndarray,
         state: np.ndarray,
         depth_u16: np.ndarray | None,
-    ) -> np.ndarray:
-        out = np.asarray(action, dtype=np.float32).copy()
-        if not self.cfg.enabled or depth_u16 is None or self.phase == "done":
-            return out
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Blend policy action with depth-assisted grasp control based on wrist D405 depth."""
+        cfg = self.cfg
+        pol = np.asarray(policy_action, dtype=np.float32)
+        depth_m, valid_px = extract_target_depth_m(depth_u16, cfg)
 
-        offset_xy: tuple[float, float] | None = None
-        med: float | None
-        if self.cfg.track_enabled:
-            blob = nearest_depth_blob(
-                depth_u16,
-                roi_frac=self.cfg.track_roi_frac,
-                min_mm=self.cfg.min_mm,
-                max_mm=self.cfg.max_mm,
-                band_mm=self.cfg.track_band_mm,
-            )
-            if blob is not None:
-                ox, oy, med = blob
-                offset_xy = (ox, oy)
+        # 1. Update pre-grasp standoff engagement state
+        if depth_m is not None:
+            self._last_valid_depth_m = depth_m
+            if not self._engaged and (cfg.standoff_min_m <= depth_m <= cfg.standoff_max_m):
+                self._engaged = True
+            elif self._engaged and not self._closing and depth_m > cfg.disengage_dist_m:
+                self._engaged = False
+
+            if self._engaged and depth_m <= cfg.close_dist_m:
+                self._closing = True
+
+        # 2. Determine raw blend weight alpha(d)
+        if not self._engaged:
+            raw_alpha = 0.0
+            eff_depth_m = depth_m if depth_m is not None else cfg.max_valid_m
+            phase = "policy_approach"
+        elif self._closing:
+            self._close_steps += 1
+            raw_alpha = 1.0
+            eff_depth_m = depth_m if depth_m is not None else cfg.blind_zone_m
+            phase = "depth_close"
+            # Release back to learned policy for lift/transport after firm jaw closure
+            if self._close_steps >= cfg.close_hold_steps:
+                self._engaged = False
+                self._closing = False
+                self._close_steps = 0
+                raw_alpha = 0.0
+                phase = "policy_lift"
+        elif depth_m is None:
+            # Already engaged inside standoff, now inside D405 <7cm blind zone -> latch depth controller
+            if self._last_valid_depth_m is not None and self._last_valid_depth_m <= cfg.standoff_max_m:
+                self._closing = True
+                raw_alpha = 1.0
+                eff_depth_m = cfg.blind_zone_m
+                phase = "blind_zone_close"
             else:
-                med = None
+                raw_alpha = 0.0
+                eff_depth_m = cfg.max_valid_m
+                phase = "policy_approach"
         else:
-            med = median_roi_depth_mm(
-                depth_u16,
-                roi_frac=self.cfg.roi_frac,
-                min_mm=self.cfg.min_mm,
-                max_mm=self.cfg.max_mm,
+            eff_depth_m = depth_m
+            raw_alpha = compute_sigmoid_alpha(
+                wrist_depth_m=eff_depth_m,
+                engage_dist_m=cfg.engage_dist_m,
+                slope=cfg.sigmoid_slope,
+                blind_zone_m=cfg.blind_zone_m,
             )
-        self.last_depth_mm = med
-        self.last_offset_xy = offset_xy
+            phase = "standoff_blend"
 
-        if self.phase == "closing":
-            return self._force_close(out, state)
+        # 3. Smooth alpha via EMA to prevent handover jerk from depth noise
+        ema = float(np.clip(cfg.alpha_ema, 0.05, 1.0))
+        self._alpha_smooth = ema * raw_alpha + (1.0 - ema) * self._alpha_smooth
+        alpha = float(np.clip(self._alpha_smooth, 0.0, 1.0))
 
-        if med is None:
-            return out
-
-        if self.phase == "idle":
-            if med <= self.cfg.enter_mm:
-                self.phase = "grasping"
-            else:
-                # Still nudge laterally while approaching if we see a near-ish blob.
-                if offset_xy is not None and med <= self.cfg.exit_mm:
-                    self._apply_lateral(out, state, offset_xy[0])
-                    self._dampen_approach(out, state)
-                elif med <= self.cfg.exit_mm:
-                    self._dampen_approach(out, state)
-                return out
-
-        if self.phase == "grasping" and med >= self.cfg.exit_mm:
-            self.phase = "idle"
-            return out
-
-        if self.phase != "grasping":
-            return out
-
-        if offset_xy is not None:
-            self._apply_lateral(out, state, offset_xy[0])
-
-        error = med - self.cfg.target_mm  # >0 → too far
-        for name in self.cfg.vertical_joints:
-            if name not in JOINT_NAMES:
-                continue
-            i = JOINT_NAMES.index(name)
-            sign = float(self.cfg.joint_signs.get(name, 1.0))
-            delta = sign * self.cfg.gain_deg_per_mm * error
-            delta = float(np.clip(delta, -self.cfg.max_delta_deg, self.cfg.max_delta_deg))
-            # Correct around current state so we don't fight stale chunk targets too hard.
-            out[i] = float(state[i]) + delta
-
-        if abs(error) <= self.cfg.tol_mm and self.cfg.close_gripper:
-            self.phase = "closing"
-            self._close_left = max(1, int(self.cfg.hold_close_frames))
-            return self._force_close(out, state)
-        return out
-
-    def _dampen_approach(self, out: np.ndarray, state: np.ndarray) -> None:
-        """Shrink base arm deltas so ACT cannot race past the object before grasp."""
-        scale = float(self.cfg.approach_dampen)
-        if scale >= 0.999:
-            return
-        scale = float(np.clip(scale, 0.05, 1.0))
-        st = np.asarray(state, dtype=np.float32).reshape(-1)
-        n = min(5, out.shape[0], st.shape[0])  # arm joints only; leave gripper
-        out[:n] = st[:n] + scale * (out[:n] - st[:n])
-
-    def _apply_lateral(self, out: np.ndarray, state: np.ndarray, offset_x: float) -> None:
-        """Steer so the nearest blob moves toward image center (offset_x → 0)."""
-        for name in self.cfg.lateral_joints:
-            if name not in JOINT_NAMES:
-                continue
-            i = JOINT_NAMES.index(name)
-            sign = float(self.cfg.lateral_signs.get(name, 1.0))
-            # Object right of center (offset_x > 0) → signed pan toward it.
-            delta = sign * self.cfg.gain_deg_per_norm * float(offset_x)
-            delta = float(np.clip(delta, -self.cfg.max_delta_deg, self.cfg.max_delta_deg))
-            out[i] = float(state[i]) + delta
-
-    def _force_close(self, action: np.ndarray, state: np.ndarray) -> np.ndarray:
-        gi = JOINT_NAMES.index("gripper")
-        action[gi] = float(self.cfg.gripper_closed)
-        self._close_left -= 1
-        if self._close_left > 0:
-            return action
-
-        if not self.cfg.detect_grasp:
-            self.phase = "done"
-            return action
-
-        measured = float(np.asarray(state, dtype=np.float32)[gi])
-        residual = abs(measured - float(self.cfg.gripper_closed))
-        self.last_gripper_residual = residual
-        held_stall = gripper_stall_held(
-            measured, self.cfg.gripper_closed, stall_gap=self.cfg.stall_gap
-        )
-        # Thin objects (keys) often close almost fully — residual stays small.
-        # Optional depth confirm: object still near target_mm after close ⇒ held.
-        held_depth = False
-        d = self.last_depth_mm
-        if self.cfg.depth_confirm and d is not None:
-            held_depth = abs(d - self.cfg.target_mm) <= self.cfg.depth_confirm_tol_mm
-        if self.cfg.depth_confirm:
-            held = held_stall or held_depth
+        # 4. Blend actions
+        if alpha <= 1e-4:
+            blended = pol
         else:
-            held = held_stall
-        self.grasp_held = held
-        if held:
-            why = []
-            if held_stall:
-                why.append(f"stall residual={residual:.2f}>={self.cfg.stall_gap}")
-            if held_depth:
-                why.append(f"depth={d:.0f}mm~{self.cfg.target_mm:.0f}")
-            print(f"[depth-grasp] HELD ({', '.join(why)})", flush=True)
-            self.phase = "done"
-            return action
+            depth_act = self._analytic_grasp_action(state=state, policy_action=pol, depth_m=eff_depth_m)
+            blended = (1.0 - alpha) * pol + alpha * depth_act
 
-        depth_msg = f" depth={d:.0f}mm" if d is not None else ""
-        print(
-            f"[depth-grasp] MISS residual={residual:.2f} (stall>={self.cfg.stall_gap}){depth_msg}",
-            flush=True,
-        )
-        if self._retries_left > 0:
-            self._retries_left -= 1
-            self.phase = "grasping"
-            action[gi] = float(self.cfg.gripper_open)
-            print(
-                f"[depth-grasp] retry ({self._retries_left} left) — reopening gripper",
-                flush=True,
-            )
-            return action
-
-        self.phase = "done"
-        return action
+        info = {
+            "phase": phase,
+            "engaged": self._engaged,
+            "closing": self._closing,
+            "wrist_depth_m": depth_m,
+            "valid_pixels": valid_px,
+            "raw_alpha": round(raw_alpha, 4),
+            "alpha": round(alpha, 4),
+        }
+        return blended.astype(np.float32), info
