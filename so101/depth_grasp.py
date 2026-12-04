@@ -602,8 +602,19 @@ class DepthGraspController:
             lat_cap = float(self.cfg.max_delta_deg)
         vert_cap = float(self.cfg.max_delta_deg)
 
+        ox_max = float(self.cfg.close_ox_max)
+        oy_max = float(self.cfg.close_oy_max)
+        centered = True
+        oy_ok = True
+        ox_err = 0.0
+
         if offset_xy is not None:
             ox_err = float(offset_xy[0]) - float(self.cfg.close_ox_bias)
+            if ox_max > 0.0:
+                centered = abs(ox_err) <= ox_max
+            if oy_max > 0.0:
+                oy_ok = abs(float(offset_xy[1])) <= oy_max
+
             for name in self.cfg.lateral_joints:
                 if name not in JOINT_NAMES:
                     continue
@@ -629,6 +640,9 @@ class DepthGraspController:
                             vert_cap,
                         )
                     )
+        elif ox_max > 0.0 or oy_max > 0.0:
+            centered = False
+            oy_ok = False
 
         eff_target = float(self.cfg.target_mm) - float(self.cfg.preclose_push_mm)
         depth_err = None if med is None else float(med) - eff_target
@@ -676,7 +690,7 @@ class DepthGraspController:
         }
 
         # Stronger depth pan when the blob is off-center (finish the last few cm laterally).
-        ox_abs = abs(float(offset_xy[0])) if offset_xy is not None else 0.0
+        ox_abs = abs(ox_err) if offset_xy is not None else 0.0
         lat_w_act = w
         if ox_abs > 0.05:
             lat_w_act = float(
@@ -708,8 +722,10 @@ class DepthGraspController:
                 self._saw_gripper_open
                 and depth_err is not None
                 and abs(float(depth_err)) <= float(self.cfg.fuse_close_err_mm)
+                and centered
+                and oy_ok
             ):
-                # Near contact: pinch even if ACT stalls mid-open (hover fix).
+                # Near contact and aligned: pinch even if ACT stalls mid-open (hover fix).
                 fused_delta[_GRIPPER_IDX] = float(self.cfg.gripper_closed) - float(
                     st[_GRIPPER_IDX]
                 )
@@ -734,7 +750,8 @@ class DepthGraspController:
         if (
             self._frame % 30 == 0
             or log_grip
-            or self._last_center_log not in {"fuse", "empty_open", "held", "fuse_force_open", "fuse_force_close"}
+            or self._last_center_log
+            not in {"fuse", "empty_open", "held", "fuse_force_open", "fuse_force_close"}
         ):
             ox_s = f"{offset_xy[0]:+.2f}" if offset_xy is not None else "none"
             d = f"{med:.0f}mm" if med is not None else "none"
@@ -812,7 +829,7 @@ class DepthGraspController:
     def _override_fuse_retry(
         self, act: np.ndarray, st: np.ndarray, n: int
     ) -> np.ndarray:
-        """Open jaws and retreat a few degrees, then resume fuse grasp."""
+        """Open jaws and retreat a few degrees, then resume grasp."""
         cmd = np.asarray(st[:n], dtype=np.float32).copy()
         if cmd.shape[0] < act.shape[0]:
             full = act.copy()
@@ -860,12 +877,23 @@ class DepthGraspController:
             self._empty_open_left = 0
             self._pan_limited = False
             self._lateral_anchor = {}
-            print(
-                f"[depth-grasp] retry done — re-approach with fuse "
-                f"| {format_joint_angles(st)}",
-                flush=True,
-            )
-            self._last_center_log = "fuse"
+            if self.cfg.align_only and not self.cfg.fuse_mode:
+                self._align_released = False
+                self._align_ok_left = 0
+                self.phase = "idle"
+                print(
+                    f"[depth-grasp] retry done — re-aligning with depth "
+                    f"| {format_joint_angles(st)}",
+                    flush=True,
+                )
+                self._last_center_log = "retry_align"
+            else:
+                print(
+                    f"[depth-grasp] retry done — re-approach with fuse "
+                    f"| {format_joint_angles(st)}",
+                    flush=True,
+                )
+                self._last_center_log = "fuse"
         return out
 
     def _fuse_empty_open(
@@ -975,10 +1003,26 @@ class DepthGraspController:
         med: float | None,
         offset_xy: tuple[float, float] | None,
     ) -> np.ndarray:
-        """Phased hybrid: ACT approach → depth pan-align → ACT close.
+        """Phased hybrid: ACT approach → depth pan-align → ACT close (+ optional retry).
 
         Never freezes pan forever, never binary-snaps jaws.
         """
+        st = np.asarray(state, dtype=np.float32).reshape(-1)
+        n = min(out.shape[0], st.shape[0], len(JOINT_NAMES))
+
+        if _GRIPPER_IDX < st.shape[0] and float(st[_GRIPPER_IDX]) >= float(
+            self.cfg.open_seen_min
+        ):
+            self._saw_gripper_open = True
+
+        # Retreat & reopen after a missed ACT pinch, then re-align.
+        if self._retry_left > 0:
+            return self._override_fuse_retry(out, st, n)
+
+        # Clip confirmed held → 100% ACT place-in-bowl.
+        if self._place_mode or self.grasp_held is True:
+            return self._override_fuse_place(out, st, n)
+
         act_grip = float(out[_GRIPPER_IDX])
         warmup = max(0, int(self.cfg.warmup_hold_frames))
         approach_end = warmup + max(0, int(self.cfg.act_approach_frames))
@@ -987,15 +1031,17 @@ class DepthGraspController:
             if self.cfg.hold_gripper_open_until_aligned:
                 out[_GRIPPER_IDX] = float(self.cfg.gripper_open)
 
-        # After align release: pure ACT forever (incl. gripper close).
+        # After align release: pure ACT close (+ stall/miss detect if enabled).
         if self._align_released:
             if self._last_center_log != "act_close":
                 print(
                     f"[depth-grasp] ACT close (depth hands off) "
-                    f"| {format_joint_angles(state)}",
+                    f"| {format_joint_angles(st)}",
                     flush=True,
                 )
                 self._last_center_log = "act_close"
+            if self.cfg.detect_grasp:
+                return self._fuse_empty_open(out, st, act=out)
             return out
 
         # Timed ACT-only approach (home is already near, so don't gate only on mm).
@@ -1006,7 +1052,7 @@ class DepthGraspController:
                 print(
                     f"[depth-grasp] ACT approach "
                     f"(frame {self._frame}/{approach_end}, depth only after) "
-                    f"| {format_joint_angles(state)}",
+                    f"| {format_joint_angles(st)}",
                     flush=True,
                 )
                 self._last_center_log = "act_approach"
@@ -1021,7 +1067,7 @@ class DepthGraspController:
                 d = f"{med:.0f}mm" if med is not None else "none"
                 print(
                     f"[depth-grasp] ACT approach (depth={d}, enter≤{self.cfg.enter_mm:.0f}) "
-                    f"| {format_joint_angles(state)}",
+                    f"| {format_joint_angles(st)}",
                     flush=True,
                 )
                 self._last_center_log = "act_far"
@@ -1029,17 +1075,17 @@ class DepthGraspController:
 
         if self.phase != "grasping":
             self.phase = "grasping"
-            self._capture_lateral_anchor(state)
+            self._capture_lateral_anchor(st)
             self._align_ok_left = 0
             print(
                 f"[depth-grasp] depth align ON depth={med:.0f}mm "
-                f"(jaws held open until centered) | {format_joint_angles(state)}",
+                f"(jaws held open until centered) | {format_joint_angles(st)}",
                 flush=True,
             )
             self._last_center_log = "align_on"
 
         if not self._lateral_anchor:
-            self._capture_lateral_anchor(state)
+            self._capture_lateral_anchor(st)
 
         ox_bias = float(self.cfg.close_ox_bias)
         ox_err = 0.0
@@ -1056,13 +1102,13 @@ class DepthGraspController:
         # Depth pan only while misaligned and under pan budget.
         # If the budget is spent, leave ACT's pan alone (do NOT freeze to measured).
         if offset_xy is not None and not centered and not self._pan_limited:
-            self._apply_lateral(out, state, ox_err)
+            self._apply_lateral(out, st, ox_err)
             if self.cfg.track_oy:
-                self._apply_oy(out, state, offset_xy[1])
+                self._apply_oy(out, st, offset_xy[1])
             if self._pan_limited and self._last_center_log != "pan_cap_align":
                 print(
                     f"[depth-grasp] pan limit ±{self.cfg.center_pan_limit_deg:.0f}° "
-                    f"— stop depth pan, ACT owns pan | {format_joint_angles(state)}",
+                    f"— stop depth pan, ACT owns pan | {format_joint_angles(st)}",
                     flush=True,
                 )
                 self._last_center_log = "pan_cap_align"
@@ -1076,7 +1122,7 @@ class DepthGraspController:
                 ox_s = f"{offset_xy[0]:+.2f}" if offset_xy is not None else "none"
                 print(
                     f"[depth-grasp] aligned ox={ox_s} depth={med:.0f}mm "
-                    f"— ACT owns close | {format_joint_angles(state)}",
+                    f"— ACT owns close | {format_joint_angles(st)}",
                     flush=True,
                 )
                 self._last_center_log = "aligned"
@@ -1086,7 +1132,7 @@ class DepthGraspController:
                 ox_s = f"{offset_xy[0]:+.2f}" if offset_xy is not None else "none"
                 print(
                     f"[depth-grasp] center settle {self._align_ok_left}/{need} "
-                    f"ox={ox_s} | {format_joint_angles(state)}",
+                    f"ox={ox_s} | {format_joint_angles(st)}",
                     flush=True,
                 )
                 self._last_center_log = "settle_align"
@@ -1098,7 +1144,7 @@ class DepthGraspController:
                 print(
                     f"[depth-grasp] aligning ox={ox_s} "
                     f"(need |ox|≤{self.cfg.close_ox_max:.2f}) depth={med:.0f}mm "
-                    f"| {format_joint_angles(state)}",
+                    f"| {format_joint_angles(st)}",
                     flush=True,
                 )
                 self._last_center_log = "wait_align"
